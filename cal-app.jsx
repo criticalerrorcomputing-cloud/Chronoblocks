@@ -1,0 +1,1064 @@
+/* ============================================================
+   Chrono — app root. Owns all state and the single pointer-drag
+   engine that powers move / resize / tray-drag / group-move /
+   marquee-select. Components stay dumb; everything routes here.
+   ============================================================ */
+const { useState, useEffect, useRef, useMemo } = React;
+const C = window.CHRONO;
+
+let toastSeq = 0;
+
+function CalendarApp() {
+  const init = useRef(C.load()).current;
+  const [events, setEvents] = useState(init.events);
+  const [types, setTypes] = useState(init.types);
+  const [tray, setTray] = useState(init.tray);
+  const [rules, setRules] = useState(init.rules || C.DEFAULT_RULES);
+  const [traySections, setTraySections] = useState(init.traySections || []);
+  const [trayWidth, setTrayWidth] = useState(() => { try { return parseInt(localStorage.getItem("cb-tray-w"), 10) || 268; } catch (e) { return 268; } });
+  const [unsortedCollapsed, setUnsortedCollapsed] = useState(false);
+  const [weekOffset, setWeekOffset] = useState(init.weekOffset || 0);
+  const [viewMode, setViewMode] = useState(() => { try { const v = localStorage.getItem("cb-view"); return (v === "month" || v === "year") ? v : "week"; } catch (e) { return "week"; } });
+  const [monthOffset, setMonthOffset] = useState(0);
+  const [yearOffset, setYearOffset] = useState(0);
+  const [miniOpen, setMiniOpen] = useState(false);
+  const [yearPickerOpen, setYearPickerOpen] = useState(false);
+  const lastBinaryRef = useRef("week");
+  useEffect(() => { try { localStorage.setItem("cb-view", viewMode); } catch (e) {} if (viewMode !== "year") lastBinaryRef.current = viewMode; }, [viewMode]);
+
+  const [selectedIds, setSelectedIds] = useState([]);
+  const [editingTitleId, setEditingTitleId] = useState(null);
+  const [selectedTrayId, setSelectedTrayId] = useState(null);
+  const [ctx, setCtx] = useState(null);
+  const [editId, setEditId] = useState(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [rulesOpen, setRulesOpen] = useState(false);
+  const [collision, setCollision] = useState(null);
+  const [cascade, setCascade] = useState(null);
+  const [activeTier, setActiveTier] = useState(0);   // which resolver tier is live: 0 = tier one (collision), 1 = tier two (cascade step)
+  const [preview, setPreview] = useState(null);   // { iso, moves } shadow preview for the hovered resolver option
+  const [toasts, setToasts] = useState([]);
+  const [trayHidden, setTrayHidden] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(() => { try { return localStorage.getItem("cb-help") !== "0"; } catch (e) { return true; } });
+  useEffect(() => { try { localStorage.setItem("cb-help", helpOpen ? "1" : "0"); } catch (e) {} }, [helpOpen]);
+
+  const [drag, setDrag] = useState(null);       // meta of thing(s) being dragged (for dimming/tray-arm)
+  const [ghosts, setGhosts] = useState(null);    // array of live ghost rects
+  const [marquee, setMarquee] = useState(null);  // {x0,y0,x1,y1} client coords
+  const [resizeTip, setResizeTip] = useState(null);
+  const [glowTrayIds, setGlowTrayIds] = useState([]);
+  const [editTrayId, setEditTrayId] = useState(null);
+  const [theme, setTheme] = useState(() => { try { return localStorage.getItem("cb-theme") || "dark"; } catch (e) { return "dark"; } });
+  useEffect(() => { document.documentElement.dataset.theme = theme; try { localStorage.setItem("cb-theme", theme); } catch (e) {} }, [theme]);
+
+  const scrollRef = useRef(null);
+  const colRefs = useRef([]);
+  const dragRef = useRef(null);
+  const clipboardRef = useRef([]);
+  const selRef = useRef([]);
+  const clickTrackRef = useRef({ id: null, t: 0 });
+  const resolveAtRef = useRef(null);   // where to anchor the resolve popover (last drop point)
+  function glowTray(ids) { setGlowTrayIds(ids); setTimeout(() => setGlowTrayIds(g => g.filter(x => !ids.includes(x))), 3500); }
+  useEffect(() => { selRef.current = selectedIds; }, [selectedIds]);
+
+  const typeMap = useMemo(() => Object.fromEntries(types.map(t => [t.id, t])), [types]);
+  const monday = useMemo(() => C.addWeeks(C.mondayOf(new Date()), weekOffset), [weekOffset]);
+  const days = useMemo(() => C.weekDates(monday), [monday]);
+  const todayIso = C.isoOf(new Date());
+
+  /* ---------- month / year views ---------- */
+  const monthAnchor = useMemo(() => { const n = new Date(); return C.addMonths(new Date(n.getFullYear(), n.getMonth(), 1), monthOffset); }, [monthOffset]);
+  const monthWeeks = useMemo(() => C.monthMatrix(monthAnchor), [monthAnchor]);
+  const weekIsos = useMemo(() => days.map(d => d.iso), [days]);
+  const yearShown = viewMode === "year" ? new Date().getFullYear() + yearOffset
+    : viewMode === "month" ? monthAnchor.getFullYear()
+    : days[0].date.getFullYear();
+  const miniAnchor = useMemo(() => {
+    const ref = viewMode === "month" ? monthAnchor : days[3].date;
+    return new Date(ref.getFullYear(), ref.getMonth(), 1);
+  }, [viewMode, monthAnchor, days]);
+
+  const weekOffsetFor = (date) => Math.round((C.mondayOf(date).getTime() - C.mondayOf(new Date()).getTime()) / (7 * 86400000));
+  const goPrev = () => viewMode === "year" ? setYearOffset(y => y - 1) : viewMode === "month" ? setMonthOffset(m => m - 1) : setWeekOffset(w => w - 1);
+  const goNext = () => viewMode === "year" ? setYearOffset(y => y + 1) : viewMode === "month" ? setMonthOffset(m => m + 1) : setWeekOffset(w => w + 1);
+  const goToday = () => viewMode === "year" ? setYearOffset(0) : viewMode === "month" ? setMonthOffset(0) : setWeekOffset(0);
+  function toggleView() {
+    const cur = viewMode === "year" ? lastBinaryRef.current : viewMode;
+    if (cur === "week") {
+      const d = days[3].date, t = new Date();           // align month to the visible week
+      setMonthOffset((d.getFullYear() - t.getFullYear()) * 12 + (d.getMonth() - t.getMonth()));
+      setViewMode("month");
+    } else { setViewMode("week"); }
+    setMiniOpen(false); setCtx(null);
+  }
+  function toggleYear() { setViewMode(v => v === "year" ? lastBinaryRef.current : "year"); setMiniOpen(false); setCtx(null); setYearPickerOpen(false); }
+  function openDay(iso) { setWeekOffset(weekOffsetFor(C.dateFromIso(iso))); setViewMode("week"); setMiniOpen(false); }
+  function pickDate(date) { setWeekOffset(weekOffsetFor(date)); setViewMode("week"); setMiniOpen(false); }
+  function openMonth(date) { const t = new Date(); setMonthOffset((date.getFullYear() - t.getFullYear()) * 12 + (date.getMonth() - t.getMonth())); setViewMode("month"); }
+  function jumpToYear(Y) {
+    const t = new Date();
+    if (viewMode === "year") setYearOffset(Y - t.getFullYear());
+    else if (viewMode === "month") setMonthOffset((Y - t.getFullYear()) * 12 + (monthAnchor.getMonth() - t.getMonth()));
+    else { const ref = days[0].date; setWeekOffset(weekOffsetFor(new Date(Y, ref.getMonth(), ref.getDate()))); }
+    setYearPickerOpen(false);
+  }
+
+  /* recurring (locked) blocks for the visible week, merged with real events */
+  const recurring = useMemo(() => C.recurringFor(rules, days), [rules, days]);
+  const allEvents = useMemo(() => events.concat(recurring), [events, recurring]);
+  const allRef = useRef(allEvents);
+  useEffect(() => { allRef.current = allEvents; }, [allEvents]);
+  const eventsRef = useRef(events);
+  useEffect(() => { eventsRef.current = events; }, [events]);
+  const trayRef = useRef(tray);
+  useEffect(() => { trayRef.current = tray; }, [tray]);
+
+  /* ---------- undo / redo ----------
+     Snapshots `events` AND `tray` together, so operations that move
+     blocks between the board and the tray (stash / park / dedupe /
+     cascade) undo as a single unit — no orphaned tray copies. The
+     `applying` guard stops replays from re-recording. */
+  const histRef = useRef({ past: [], future: [], applying: false });
+  const prevSnapRef = useRef({ events: init.events, tray: init.tray });
+  const [histState, setHistState] = useState({ canUndo: false, canRedo: false });
+  const syncHist = () => { const h = histRef.current; setHistState({ canUndo: h.past.length > 0, canRedo: h.future.length > 0 }); };
+  useEffect(() => {
+    const h = histRef.current;
+    if (h.applying) { h.applying = false; prevSnapRef.current = { events, tray }; return; }
+    const prev = prevSnapRef.current;
+    if (events !== prev.events || tray !== prev.tray) {
+      h.past.push(prev);
+      if (h.past.length > 80) h.past.shift();
+      h.future = [];
+      prevSnapRef.current = { events, tray };
+      syncHist();
+    }
+  }, [events, tray]);
+  function applySnap(s) { setEvents(s.events); setTray(s.tray); }
+  function undo() {
+    const h = histRef.current;
+    if (!h.past.length) return;
+    h.applying = true;
+    h.future.push({ events: eventsRef.current, tray: trayRef.current });
+    const prev = h.past.pop();
+    prevSnapRef.current = prev;
+    applySnap(prev); setSelectedIds([]); setCollision(null); setCascade(null); setActiveTier(0); setPreview(null);
+    syncHist(); toast("Undid last change");
+  }
+  function redo() {
+    const h = histRef.current;
+    if (!h.future.length) return;
+    h.applying = true;
+    h.past.push({ events: eventsRef.current, tray: trayRef.current });
+    const next = h.future.pop();
+    prevSnapRef.current = next;
+    applySnap(next); setSelectedIds([]);
+    syncHist(); toast("Redid change");
+  }
+
+  useEffect(() => { C.save({ events, types, tray, rules, traySections, weekOffset }); }, [events, types, tray, rules, traySections, weekOffset]);
+  useEffect(() => { try { localStorage.setItem("cb-tray-w", String(trayWidth)); } catch (e) {} }, [trayWidth]);
+
+  useEffect(() => {
+    const go = () => { if (scrollRef.current) scrollRef.current.scrollTop = 7 * 60 * C.PX_PER_MIN - 40; };
+    go(); requestAnimationFrame(go); const t = setTimeout(go, 80);
+    return () => clearTimeout(t);
+  }, []);
+
+  /* While a resolver option is previewed, anchor on the BLOCK BEING PLACED and
+     hold the view steady — only nudge the scroll if the drop itself is off-screen.
+     (We used to frame the whole moved range, but a long shove/cascade then yanked
+     the viewport to the top of the action — disorienting. Keeping the drop as a
+     stable focal point lets the rest of the line slide around it.) */
+  useEffect(() => {
+    const sc = scrollRef.current;
+    if (!preview || !sc) return;
+    const pxmin = C.PX_PER_MIN;
+    let ds = null, de = null;
+    const dropId = preview.dropId;
+    if (dropId && preview.pos && preview.pos[dropId]) { ds = preview.pos[dropId].start; de = preview.pos[dropId].end; }
+    if (ds == null) {
+      const ph = (preview.phantoms || []).find(p => p.drop) || (preview.phantoms || [])[0];
+      if (ph) { ds = ph.start; de = ph.end; }
+    }
+    if (ds == null) return;                                       // no identifiable drop → leave the view put
+    const M = 28, topPx = ds * pxmin - M, botPx = de * pxmin + M;
+    const viewTop = sc.scrollTop, viewH = sc.clientHeight;
+    let target = viewTop;
+    if (topPx < viewTop) target = topPx;                          // drop sits above the fold → bring it down (minimum)
+    else if (botPx > viewTop + viewH) target = botPx - viewH;     // drop sits below the fold → bring it up (minimum)
+    target = Math.max(0, Math.min(target, sc.scrollHeight - viewH));
+    if (Math.abs(target - viewTop) > 2) sc.scrollTo({ top: target, behavior: "smooth" });
+  }, [preview]);
+
+  const toast = (msg) => {
+    const id = ++toastSeq;
+    setToasts(t => [...t, { id, msg }]);
+    setTimeout(() => setToasts(t => t.filter(x => x.id !== id)), 2600);
+  };
+
+  /* ---------- pointer → time/day ---------- */
+  function pointerToTime(clientY, di) {
+    const col = colRefs.current[di] || colRefs.current[0];
+    if (!col) return 0;
+    const r = col.getBoundingClientRect();
+    return C.clamp((clientY - r.top) / C.PX_PER_MIN, 0, C.DAY_MIN);
+  }
+  function pointerToDay(clientX) {
+    for (let i = 0; i < 7; i++) {
+      const col = colRefs.current[i]; if (!col) continue;
+      const r = col.getBoundingClientRect();
+      if (clientX >= r.left && clientX < r.right) return i;
+    }
+    const first = colRefs.current[0] && colRefs.current[0].getBoundingClientRect();
+    if (first && clientX < first.left) return 0;
+    return 6;
+  }
+  const dayIndexOf = (iso) => days.findIndex(d => d.iso === iso);
+
+  /* ============================================================
+     DRAG ENGINE
+     ============================================================ */
+  function beginMove(e, ev) {
+    if (ev.recurring) return;             // locked blocks don't move
+    e.preventDefault();
+    setEditingTitleId(null); setCtx(null);
+    const di = dayIndexOf(ev.date);
+    const grabTime = pointerToTime(e.clientY, di < 0 ? 0 : di);
+
+    const isGroup = selRef.current.length > 1 && selRef.current.includes(ev.id);
+    if (!isGroup) setSelectedIds([ev.id]);
+
+    if (isGroup) {
+      const members = selRef.current
+        .map(id => events.find(x => x.id === id)).filter(Boolean)
+        .map(m => ({ id: m.id, di: dayIndexOf(m.date), start: m.start, end: m.end, dur: m.end - m.start, color: typeMap[m.typeId]?.color, title: m.title }));
+      dragRef.current = { mode: "group", anchorDi: di, anchorStart: ev.start, grabOffset: grabTime - ev.start, members, ids: members.map(m => m.id), moved: false, pointerId: e.pointerId };
+      setDrag({ ids: members.map(m => m.id), moving: false });
+    } else {
+      dragRef.current = { mode: "move", id: ev.id, dur: ev.end - ev.start, grabOffset: grabTime - ev.start, color: typeMap[ev.typeId]?.color, title: ev.title, moved: false, pointerId: e.pointerId };
+      setDrag({ ids: [ev.id], moving: false });
+    }
+    addDragListeners();
+  }
+
+  function beginResize(e, ev, edge) {
+    if (ev.recurring) return;
+    e.preventDefault();
+    setSelectedIds([ev.id]); setEditingTitleId(null); setCtx(null);
+    dragRef.current = { mode: "resize", edge, id: ev.id, date: ev.date, fixedStart: ev.start, fixedEnd: ev.end, color: typeMap[ev.typeId]?.color, title: ev.title, pointerId: e.pointerId };
+    setDrag({ ids: [ev.id] });
+    addDragListeners();
+  }
+
+  function beginTrayDrag(e, t) {
+    e.preventDefault();
+    dragRef.current = { mode: "tray", trayItem: t, dur: t.duration, color: typeMap[t.typeId]?.color, title: t.title, moved: false, overTray: false, pointerId: e.pointerId };
+    setDrag({ ids: [] });
+    addDragListeners();
+  }
+
+  function addDragListeners() {
+    window.addEventListener("pointermove", onDragMove);
+    window.addEventListener("pointerup", onDragUp);
+  }
+  function removeDragListeners() {
+    window.removeEventListener("pointermove", onDragMove);
+    window.removeEventListener("pointerup", onDragUp);
+  }
+
+  function onDragMove(e) {
+    const d = dragRef.current; if (!d) return;
+    d.moved = true;
+    if (!d._mv) { d._mv = true; setDrag(dd => dd ? { ...dd, moving: true } : dd); }
+    const di = pointerToDay(e.clientX);
+    const all = allRef.current;
+
+    /* RESIZE */
+    if (d.mode === "resize") {
+      const t = C.snap(pointerToTime(e.clientY, di));
+      let start = d.fixedStart, end = d.fixedEnd;
+      if (d.edge === "top") {
+        const lo = C.resizeBound(all, d.date, d.id, "top");
+        start = C.clamp(t, lo, d.fixedEnd - C.MIN_DUR);
+      } else {
+        const hi = C.resizeBound(all, d.date, d.id, "bottom");
+        end = C.clamp(t, d.fixedStart + C.MIN_DUR, hi);
+      }
+      const dgi = dayIndexOf(d.date);
+      setGhosts([{ di: dgi, start, end, valid: true, color: d.color, title: d.title }]);
+      d.live = { start, end };
+      const edgeTime = d.edge === "top" ? start : end;
+      setResizeTip({ x: e.clientX, y: e.clientY, time: C.fmtTime(edgeTime), dur: C.fmtDur(end - start), edge: d.edge });
+      return;
+    }
+
+    /* GROUP MOVE */
+    if (d.mode === "group") {
+      const pTime = pointerToTime(e.clientY, di);
+      const newAnchorStart = C.snap(pTime - d.grabOffset);
+      const deltaMin = newAnchorStart - d.anchorStart;
+      const deltaDay = di - d.anchorDi;
+      /* the whole group is in flight, so none of its members should block each
+         other at their OLD spots — check fit against everything EXCEPT the
+         moving group, then guard overlaps among the group's NEW positions */
+      const allMinusGroup = all.filter(e => !d.ids.includes(e.id));
+      const gh = []; let valid = true; const live = [];
+      for (const m of d.members) {
+        const ndi = C.clamp(m.di + deltaDay, 0, 6);
+        const nStart = C.clamp(m.start + deltaMin, 0, C.DAY_MIN - m.dur);
+        const nEnd = nStart + m.dur;
+        const iso = days[ndi].iso;
+        const fits = C.isFree(allMinusGroup, iso, nStart, nEnd, null) && !d.ids.some(other => other !== m.id && live.some(L => L.iso === iso && C.overlaps(nStart, nEnd, L.start, L.end)));
+        if (!fits) valid = false;
+        gh.push({ di: ndi, start: nStart, end: nEnd, valid: true, color: m.color, title: m.title });
+        live.push({ id: m.id, iso, di: ndi, start: nStart, end: nEnd });
+      }
+      gh.forEach(g => g.valid = valid);
+      setGhosts(gh);
+      setResizeTip({ x: e.clientX, y: e.clientY, time: C.fmtTime(C.clamp(newAnchorStart, 0, C.DAY_MIN)), dur: d.members.length + " blocks", edge: "move" });
+      d.live = { members: live, valid };
+      return;
+    }
+
+    /* tray-mode: dragging within the tray reassigns the block's section */
+    if (d.mode === "tray") {
+      const el = document.elementFromPoint(e.clientX, e.clientY);
+      const secEl = el && el.closest(".tray-sec");
+      if (secEl) {
+        d.overSection = secEl.getAttribute("data-secid") || "__unsorted";
+        d.overTray = false;
+        setGhosts(null); setResizeTip(null);
+        setDrag(dd => ({ ...dd, overSecId: d.overSection, armTray: false }));
+        return;
+      }
+      d.overSection = null;
+      setDrag(dd => (dd && dd.overSecId) ? { ...dd, overSecId: null } : dd);
+    }
+
+    /* MOVE / TRAY — tray hover? */
+    const trayEl = document.querySelector(".cal-tray:not(.hidden) .tray-list");
+    let overTray = false;
+    if (trayEl) {
+      const r = trayEl.getBoundingClientRect();
+      overTray = e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
+    }
+    d.overTray = overTray && (d.mode === "move" || d.mode === "tray");
+    if (d.overTray) { setGhosts(null); setResizeTip(null); setDrag(dd => ({ ...dd, armTray: true })); return; }
+    setDrag(dd => dd && dd.armTray ? { ...dd, armTray: false } : dd);
+
+    const rawTime = pointerToTime(e.clientY, di);
+    const startUnsnapped = d.mode === "move" ? rawTime - d.grabOffset : rawTime;
+    let start = C.clamp(C.snap(startUnsnapped), 0, C.DAY_MIN - d.dur);
+    let end = start + d.dur;
+    const excl = d.mode === "move" ? d.id : null;
+    const valid = C.isFree(all, days[di].iso, start, end, excl);
+    setGhosts([{ di, start, end, valid, color: d.color, title: d.title }]);
+    setResizeTip({ x: e.clientX, y: e.clientY, time: C.fmtTime(start), dur: valid ? C.fmtDur(end - start) : "no fit", edge: "move" });
+    d.live = { di, start, end, valid };
+  }
+
+  function onDragUp(e) {
+    removeDragListeners();
+    const d = dragRef.current; dragRef.current = null;
+    setDrag(null); setGhosts(null); setResizeTip(null);
+    if (!d) return;
+    if (d.moved) { clickTrackRef.current = { id: null, t: 0 }; }   // a real drag never counts as a rename click
+    const all = allRef.current;
+
+    /* RESIZE commit */
+    if (d.mode === "resize") {
+      if (d.live && (d.live.start !== d.fixedStart || d.live.end !== d.fixedEnd)) {
+        setEvents(evs => evs.map(x => x.id === d.id ? { ...x, start: d.live.start, end: d.live.end } : x));
+        toast("Duration changed to " + C.fmtDur(d.live.end - d.live.start));
+      }
+      return;
+    }
+
+    /* GROUP MOVE commit */
+    if (d.mode === "group") {
+      if (!d.moved || !d.live) return;
+      if (d.live.valid) {
+        const byId = Object.fromEntries(d.live.members.map(m => [m.id, m]));
+        setEvents(evs => evs.map(x => byId[x.id] ? { ...x, date: byId[x.id].iso, start: byId[x.id].start, end: byId[x.id].end } : x));
+        toast(d.live.members.length + " blocks moved");
+      } else {
+        toast("Group won't fit there");
+      }
+      return;
+    }
+
+    /* dropped on tray → park */
+    if (d.overTray) {
+      if (d.mode === "move") {
+        const ev = events.find(x => x.id === d.id);
+        if (ev) {
+          const dur = ev.end - ev.start;
+          /* if it's an unaltered copy of a locked tray block that's still
+             there, don't duplicate it — just let it vanish back home */
+          const twin = tray.find(t => t.locked && t.title === ev.title && t.duration === dur && t.typeId === ev.typeId && (t.notes || "") === (ev.notes || ""));
+          setEvents(evs => evs.filter(x => x.id !== d.id));   // only the copy leaves; the locked tray block stays put, untouched
+          if (twin) { toast('Already saved · "' + ev.title + '" is in the tray'); }
+          else { setTray(tr => [...tr, { id: C.uid("t"), title: ev.title, duration: dur, typeId: ev.typeId, notes: ev.notes }]); toast('"' + ev.title + '" parked in tray'); }
+        }
+      } else { toast('"' + d.trayItem.title + '" is already in the tray'); }
+      return;
+    }
+
+    if (d.mode === "tray" && d.moved && d.overSection != null) {
+      const sid = d.overSection === "__unsorted" ? null : d.overSection;
+      setTray(tr => tr.map(x => x.id === d.trayItem.id ? { ...x, sectionId: sid } : x));
+      toast(sid ? "Moved to section" : "Moved to Unsorted");
+      return;
+    }
+    if (d.mode === "tray" && !d.moved) return;
+    if (!d.live || d.live.di == null) return;
+    const iso = days[d.live.di].iso;
+
+    /* clean drop */
+    if (d.live.valid) {
+      if (d.mode === "move") {
+        setEvents(evs => evs.map(x => x.id === d.id ? { ...x, date: iso, start: d.live.start, end: d.live.end } : x));
+      } else {
+        const t = d.trayItem, id = C.uid("ev");
+        setEvents(evs => [...evs, { id, date: iso, start: d.live.start, end: d.live.end, title: t.title, typeId: t.typeId, notes: t.notes || "" }]);
+        consumeTray(d);
+        toast('"' + t.title + '" placed · ' + C.fmtTime(d.live.start));
+      }
+      return;
+    }
+
+    /* invalid → resolver: stash-first when >2, else named two-block
+       scootch / squeeze / swap */
+    const res = C.resolveDrop(all, iso, d.live.start, d.dur, d.mode === "move" ? d.id : null);
+    if (res.ok) return;
+    const colEl = colRefs.current[d.live.di];                // anchor the popover beside the drop column
+    const cr = colEl && colEl.getBoundingClientRect();
+    resolveAtRef.current = { x: e.clientX, y: e.clientY, col: cr ? { left: cr.left, right: cr.right, top: cr.top, bottom: cr.bottom } : null };
+    addSwapOption(res, d, iso);
+    openCollision(res, d, iso);
+  }
+
+  function addSwapOption(res, d, iso) {
+    if (!(d.mode === "move" && res.overlapperIds && res.overlapperIds.length === 1)) return;
+    const Y = eventsRef.current.find(x => x.id === res.overlapperIds[0]);
+    const orig = eventsRef.current.find(x => x.id === d.id);
+    if (!Y || !orig) return;
+    /* X takes Y's start (keeping X's duration); Y takes X's old start.
+       Durations differ, so verify the trade doesn't just create a new
+       overlap (or run off the day) before offering it. */
+    const xDur = orig.end - orig.start, yDur = Y.end - Y.start;
+    const xs = Y.start, xe = Y.start + xDur;
+    const ys = orig.start, ye = orig.start + yDur;
+    const others = allRef.current.filter(e => e.id !== d.id && e.id !== Y.id);
+    const xFits = C.isFree(others.concat([{ id: Y.id, date: orig.date, start: ys, end: ye }]), iso, xs, xe, null);
+    const yFits = C.isFree(others.concat([{ id: d.id, date: iso, start: xs, end: xe }]), orig.date, ys, ye, null);
+    if (!xFits || !yFits) return;
+    res.options.unshift({ kind: "swap", key: "swap", label: `Swap with "${Y.title}"`,
+      desc: `Trade places — this takes ${C.fmtTime(Y.start)}, "${Y.title}" takes ${C.fmtTime(orig.start)}`, targetId: Y.id });
+  }
+  function commitPlace(d, iso, s, e) {
+    setEvents(evs => {
+      if (d.mode === "move") return evs.map(x => x.id === d.id ? { ...x, date: iso, start: s, end: e } : x);
+      return [...evs, { id: C.uid("ev"), date: iso, start: s, end: e, title: d.trayItem.title, typeId: d.trayItem.typeId, notes: d.trayItem.notes || "" }];
+    });
+    consumeTray(d);
+  }
+  function openCollision(res, d, iso) {
+    setCollision({ res, iso, dur: d.dur, label: d.title, color: d.color, at: resolveAtRef.current, _d: d, apply: (opt) => applyResolution(opt, d, iso) });
+  }
+  function applyResolution(opt, d, iso) {
+    setPreview(null);
+    /* scootch opens the step-by-step cascade (tier two) — keep tier one on
+       screen, locked to the chosen option, so the two tiers read left→right */
+    if (opt.kind === "scootch") {
+      setCollision(c => c ? { ...c, chosenKey: opt.key, locked: true } : c);
+      setActiveTier(1);                 // tier two (the live step) takes focus; tier one dims to a breadcrumb
+      beginCascade(opt, d, iso);
+      return;
+    }
+    setCollision(null); setCascade(null); setActiveTier(0);
+    if (opt.kind === "swap") {
+      const orig = eventsRef.current.find(x => x.id === d.id);
+      const Y = eventsRef.current.find(x => x.id === opt.targetId);
+      if (orig && Y) setEvents(evs => evs.map(x => {
+        if (x.id === d.id) return { ...x, date: iso, start: Y.start, end: Y.start + (orig.end - orig.start) };
+        if (x.id === Y.id) return { ...x, date: orig.date, start: orig.start, end: orig.start + (Y.end - Y.start) };
+        return x;
+      }));
+      toast(`Swapped with "${Y.title}"`);
+      return;
+    }
+    if (opt.kind === "stash") {
+      const ov = eventsRef.current.filter(e => opt.stashIds.includes(e.id));
+      const items = ov.map(e => ({ id: C.uid("t"), title: e.title, duration: e.end - e.start, typeId: e.typeId, notes: e.notes || "" }));
+      setTray(tr => [...tr, ...items]); setTrayHidden(false); setUnsortedCollapsed(false); glowTray(items.map(i => i.id));
+      setEvents(evs => evs.filter(e => !opt.stashIds.includes(e.id)));
+      /* re-resolve the now-smaller situation: clean drop, or 2-block scootch */
+      const remaining = allRef.current.filter(e => !opt.stashIds.includes(e.id));
+      const res2 = C.resolveDrop(remaining, iso, opt.start, d.dur, d.mode === "move" ? d.id : null);
+      if (res2.ok) { commitPlace(d, iso, res2.start, res2.end); toast(`Stashed ${items.length} · dropped in`); }
+      else { addSwapOption(res2, d, iso); openCollision(res2, d, iso); toast(`Stashed ${items.length} · now the rest`); }
+      return;
+    }
+    /* squeeze (and any other mut-based option): shrink/place in one shot */
+    setEvents(evs => {
+      let next = evs.map(x => { const m = (opt.mut || []).find(mm => mm.id === x.id); return m ? { ...x, start: m.start, end: m.end } : x; });
+      if (d.mode === "move") next = next.map(x => x.id === d.id ? { ...x, date: iso, start: opt.start, end: opt.end } : x);
+      else next = [...next, { id: C.uid("ev"), date: iso, start: opt.start, end: opt.end, title: d.trayItem.title, typeId: d.trayItem.typeId, notes: d.trayItem.notes || "" }];
+      return next;
+    });
+    consumeTray(d);
+    toast(opt.toastMsg || "Squeezed to fit");
+  }
+
+  /* ============================================================
+     STEP-WISE SCOOTCH CASCADE
+     Place the dropped block, then work a queue of pushes. Each clean
+     push applies silently; whenever a push would displace ANOTHER
+     block we pause for a confirmation (push it along too / shrink to
+     stop here / cancel). Nothing commits until the chain resolves.
+     ============================================================ */
+  function commitCascade(working, trayId, depth) {
+    setEvents(working.filter(e => !e.recurring));
+    if (trayId) { setTray(tr => tr.filter(x => x.id !== trayId)); setSelectedTrayId(null); }
+    setCascade(null); setCollision(null); setActiveTier(0); setPreview(null);
+    toast(depth > 1 ? `Scootched ${depth} blocks into place` : "Scootched into place");
+  }
+  function advanceCascade(working, queue, iso, trayId, depth) {
+    let w = working, q = queue.slice(), moved = depth;
+    while (q.length) {
+      const task = q[0];
+      const mover = w.find(x => x.id === task.moverId);
+      if (!mover) { q.shift(); continue; }
+      const dur = mover.end - mover.start;
+      const ds = task.dir === "up" ? task.boundary - dur : task.boundary;
+      const de = ds + dur;
+      const offDay = ds < 0 || de > C.DAY_MIN;
+      const P = offDay ? null : C.scootchConflict(w, iso, task.moverId, ds, de, task.dir);
+      if (!offDay && !P) {                       // clear landing — apply and move on
+        w = w.map(x => x.id === task.moverId ? { ...x, start: ds, end: de } : x);
+        q.shift(); moved++;
+        continue;
+      }
+      setCascade({ working: w, queue: q, iso, trayId, depth: moved, task, ds, de, P, offDay, moverId: task.moverId });
+      setPreview(null);
+      return;
+    }
+    commitCascade(w, trayId, moved);
+  }
+  function beginCascade(opt, d, iso) {
+    let working = allRef.current.slice(), trayId = null;
+    if (d.mode === "move") working = working.map(x => x.id === d.id ? { ...x, date: iso, start: opt.originStart, end: opt.originEnd } : x);
+    else { working = [...working, { id: C.uid("ev"), date: iso, start: opt.originStart, end: opt.originEnd, title: d.trayItem.title, typeId: d.trayItem.typeId, notes: d.trayItem.notes || "" }]; trayId = d.trayItem.id; }
+    advanceCascade(working, opt.pushes, iso, trayId, 0);
+  }
+  function cascadePushNext() {
+    const c = cascade; if (!c || !c.P) return;
+    const w = c.working.map(x => x.id === c.task.moverId ? { ...x, start: c.ds, end: c.de } : x);
+    const nextBoundary = c.task.dir === "up" ? c.ds : c.de;
+    advanceCascade(w, [{ moverId: c.P.id, dir: c.task.dir, boundary: nextBoundary }, ...c.queue.slice(1)], c.iso, c.trayId, c.depth + 1);
+  }
+  function cascadeShrink(ns, ne) {
+    const c = cascade; if (!c) return;
+    const w = c.working.map(x => x.id === c.task.moverId ? { ...x, start: ns, end: ne } : x);
+    advanceCascade(w, c.queue.slice(1), c.iso, c.trayId, c.depth + 1);
+  }
+
+  /* ============================================================
+     SHADOW PREVIEW — hover a resolver option, ghost the result on
+     the grid with movement arrows. Pure computation; no commits.
+     ============================================================ */
+  /* push the whole chain (the "scootch" default). Unlike the resolver it
+     never bails — blocks that run off the day or jam against a locked
+     block are placed as far as they go and flagged as collisions, so the
+     preview can show EVERY block's resting place + what still won't fit. */
+  function scootchChain(working, pushes, iso) {
+    const w = working.map(e => ({ ...e })), collisions = new Set();
+    let q = pushes.slice(), g = 0;
+    while (q.length && g++ < 80) {
+      const task = q.shift();
+      const mi = w.findIndex(x => x.id === task.moverId);
+      if (mi < 0) continue;
+      const mover = w[mi], dur = mover.end - mover.start;
+      let ds = task.dir === "up" ? task.boundary - dur : task.boundary, de = ds + dur;
+      if (ds < 0) { ds = 0; de = dur; collisions.add(mover.id); }
+      if (de > C.DAY_MIN) { de = C.DAY_MIN; ds = de - dur; collisions.add(mover.id); }
+      const P = C.scootchConflict(w, iso, task.moverId, ds, de, task.dir);
+      w[mi] = { ...mover, start: ds, end: de };
+      if (P) { if (P.locked) collisions.add(mover.id); else q.unshift({ moverId: P.id, dir: task.dir, boundary: task.dir === "up" ? ds : de }); }
+    }
+    return { result: w, collisions };
+  }
+  /* Turn a computed result into position OVERRIDES for the real blocks on
+     the day, so the actual events slide to where they'd land (and back on
+     mouse-out). `pos` overrides existing events; `phantoms` are result
+     blocks with no real event yet (a tray drop); `removed` are stashed. */
+  function buildPreview(iso, base, result, collisions, dropId) {
+    const baseIds = new Set(base.filter(e => !e.recurring).map(e => e.id));
+    const pos = {}, phantoms = [], seen = new Set();
+    for (const r of result) {
+      if (r.recurring) continue;
+      seen.add(r.id);
+      if (baseIds.has(r.id)) pos[r.id] = { start: r.start, end: r.end };
+      else phantoms.push({ id: r.id, start: r.start, end: r.end, title: r.title, color: (typeMap[r.typeId] || {}).color || "#888", drop: r.id === dropId });
+    }
+    const removed = new Set();
+    base.forEach(b => { if (!b.recurring && !seen.has(b.id)) removed.add(b.id); });
+    return { iso, pos, phantoms, removed, collide: collisions || new Set(), dropId };
+  }
+  function collisionResult(opt, d, iso) {
+    const base = allRef.current.filter(e => e.date === iso);
+    const ev = d.mode === "move" ? eventsRef.current.find(x => x.id === d.id) : null;
+    const mkDrop = (s, e) => d.mode === "move" ? { ...ev, start: s, end: e } : { id: "__drop", date: iso, start: s, end: e, title: d.trayItem.title, typeId: d.trayItem.typeId };
+    const none = new Set();
+    if (opt.kind === "squeeze" || opt.kind === "jump")   // both just reposition/resize the drop; nothing else moves
+      return { result: base.filter(x => !(d.mode === "move" && x.id === d.id)).concat([mkDrop(opt.start, opt.end)]), collisions: none };
+    if (opt.kind === "shove" || opt.kind === "park") {   // both: drop lands at start/end, named blocks move per mut
+      const mp = {}; (opt.mut || []).forEach(m => { mp[m.id] = m; });
+      return { result: base.filter(x => !(d.mode === "move" && x.id === d.id))
+        .map(x => mp[x.id] ? { ...x, start: mp[x.id].start, end: mp[x.id].end } : x)
+        .concat([mkDrop(opt.start, opt.end)]), collisions: none };
+    }
+    if (opt.kind === "swap") {
+      const Y = eventsRef.current.find(x => x.id === opt.targetId);
+      if (!Y) return { result: base, collisions: none };
+      /* tray swaps have no original block to displace — just show the
+         dropped block landing in the target's slot */
+      if (d.mode !== "move" || !ev)
+        return { result: base.concat([mkDrop(Y.start, Y.end)]), collisions: none };
+      return { result: base.map(x => {
+        if (x.id === d.id) return { ...x, start: Y.start, end: Y.start + (ev.end - ev.start) };
+        if (x.id === Y.id) return { ...x, start: ev.start, end: ev.start + (Y.end - Y.start) };
+        return x;
+      }), collisions: none };
+    }
+    if (opt.kind === "stash") {
+      const ss = new Set(opt.stashIds || []);
+      return { result: base.filter(x => !ss.has(x.id) && !(d.mode === "move" && x.id === d.id)).concat([mkDrop(opt.start, opt.end)]), collisions: none };
+    }
+    /* the moved block is only in `base` when it started on THIS day; if it's a
+       tray drop or a move coming from another day, add it explicitly so it
+       shows landing between the scootching blocks (squeeze already did this) */
+    const inBase = d.mode === "move" && base.some(x => x.id === d.id);
+    let working = base.map(x => d.mode === "move" && x.id === d.id ? { ...x, start: opt.originStart, end: opt.originEnd } : x);
+    if (!inBase) working = working.concat([mkDrop(opt.originStart, opt.originEnd)]);
+    return scootchChain(working, opt.pushes, iso);
+  }
+  function previewCollision(opt) {
+    const c = collision; if (!c) return;
+    const d = c._d, iso = c.iso;
+    const { result, collisions } = collisionResult(opt, d, iso);
+    const pv = buildPreview(iso, allRef.current.filter(e => e.date === iso), result, collisions, d.mode === "move" ? d.id : "__drop");
+    /* "Clear & drop" parks the overlapped blocks — show them gliding toward the
+       tray (not just fading) while the dropped block lands in the cleared slot */
+    if (opt.kind === "stash") pv.stashing = true;
+    setPreview(pv);
+  }
+  function previewCascade(which) {
+    const c = cascade; if (!c) return;
+    const base = allRef.current.filter(e => e.date === c.iso);
+    let result;
+    if (which === "shrink") {
+      const ns = c.task.dir === "up" ? (c.P ? c.P.end : 0) : c.ds;
+      const ne = c.task.dir === "up" ? c.de : (c.P ? c.P.start : C.DAY_MIN);
+      result = c.working.map(x => x.id === c.task.moverId ? { ...x, start: ns, end: ne } : x);
+    } else {
+      let w = c.working.map(x => x.id === c.task.moverId ? { ...x, start: c.ds, end: c.de } : x);
+      if (c.P) { const nb = c.task.dir === "up" ? c.ds : c.de, pd = c.P.end - c.P.start, ps = c.task.dir === "up" ? nb - pd : nb; w = w.map(x => x.id === c.P.id ? { ...x, start: ps, end: ps + pd } : x); }
+      result = w;
+    }
+    setPreview(buildPreview(c.iso, base, result.filter(e => e.date === c.iso), new Set(), c.moverId));
+  }
+  const clearPreview = () => setPreview(null);
+  /* navigate between the two live tiers (click a dimmed tier to make it active,
+     like a back/forward button). Each tier re-shows its own grid state. */
+  function goToTier(t) {
+    setActiveTier(t);
+    if (t === 1 && cascade) {
+      const base = allRef.current.filter(e => e.date === cascade.iso);
+      setPreview(buildPreview(cascade.iso, base, cascade.working.filter(e => e.date === cascade.iso && !e.recurring), new Set(), cascade.moverId));
+    } else { setPreview(null); }
+  }
+
+  /* ============================================================
+     MARQUEE (rubber-band) SELECT — starts on empty grid
+     ============================================================ */
+  function onColPointerDown(e, di) {
+    if (e.button !== 0) return;
+    if (e.target.closest(".cal-ev")) return;   // a real block — not empty space
+    setEditingTitleId(null); setCtx(null);
+    const additive = e.shiftKey || e.metaKey || e.ctrlKey;
+    const baseSel = additive ? selRef.current.slice() : [];
+    const m = { x0: e.clientX, y0: e.clientY, x1: e.clientX, y1: e.clientY, base: baseSel, moved: false };
+    dragRef.current = { mode: "marquee", m };
+    setMarquee({ x0: m.x0, y0: m.y0, x1: m.x1, y1: m.y1 });
+    window.addEventListener("pointermove", onMarqueeMove);
+    window.addEventListener("pointerup", onMarqueeUp);
+  }
+  function onMarqueeMove(e) {
+    const d = dragRef.current; if (!d || d.mode !== "marquee") return;
+    const m = d.m; m.x1 = e.clientX; m.y1 = e.clientY; m.moved = true;
+    setMarquee({ x0: m.x0, y0: m.y0, x1: m.x1, y1: m.y1 });
+    const L = Math.min(m.x0, m.x1), R = Math.max(m.x0, m.x1), T = Math.min(m.y0, m.y1), B = Math.max(m.y0, m.y1);
+    const hits = [];
+    document.querySelectorAll(".cal-ev[data-evid]").forEach(el => {
+      const id = el.getAttribute("data-evid");
+      if (id.startsWith("rule:")) return;               // can't select locked blocks
+      const b = el.getBoundingClientRect();
+      if (b.left < R && b.right > L && b.top < B && b.bottom > T) hits.push(id);
+    });
+    const merged = m.base.slice();
+    hits.forEach(id => { if (!merged.includes(id)) merged.push(id); });
+    setSelectedIds(merged);
+  }
+  function onMarqueeUp() {
+    window.removeEventListener("pointermove", onMarqueeMove);
+    window.removeEventListener("pointerup", onMarqueeUp);
+    const d = dragRef.current; dragRef.current = null;
+    if (d && d.mode === "marquee" && !d.m.moved) { setSelectedIds([]); setSelectedTrayId(null); }   // bare click clears selection + sits
+    setMarquee(null);
+  }
+
+  /* ============================================================
+     KEYBOARD — copy / paste / delete / escape
+     ============================================================ */
+  useEffect(() => {
+    const onKey = (e) => {
+      const tag = (document.activeElement && document.activeElement.tagName) || "";
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      const meta = e.metaKey || e.ctrlKey;
+      const sel = selRef.current;
+      if (e.key === "Escape") { setSelectedIds([]); setSelectedTrayId(null); setCtx(null); setMarquee(null); return; }
+      if (meta && (e.key === "z" || e.key === "Z")) { e.preventDefault(); if (e.shiftKey) redo(); else undo(); return; }
+      if (meta && (e.key === "y" || e.key === "Y")) { e.preventDefault(); redo(); return; }
+      if (meta && (e.key === "c" || e.key === "C")) {
+        if (!sel.length) return;
+        clipboardRef.current = sel.map(id => eventsRef.current.find(x => x.id === id)).filter(Boolean)
+          .map(ev => ({ di: dayIndexOf(ev.date), start: ev.start, end: ev.end, title: ev.title, typeId: ev.typeId, notes: ev.notes }));
+        toast(clipboardRef.current.length + " copied");
+        e.preventDefault(); return;
+      }
+      if (meta && (e.key === "v" || e.key === "V")) {
+        const clip = clipboardRef.current; if (!clip.length) return;
+        const working = eventsRef.current.slice();
+        const newIds = [];
+        clip.forEach(c => {
+          const di = C.clamp(c.di, 0, 6), iso = days[di].iso, dur = c.end - c.start;
+          const slot = freeSlot(working.concat(recurring), iso, c.start, dur);
+          const ne = { id: C.uid("ev"), date: iso, start: slot, end: slot + dur, title: c.title, typeId: c.typeId, notes: c.notes || "" };
+          working.push(ne); newIds.push(ne.id);
+        });
+        setEvents(working); setSelectedIds(newIds);
+        toast(newIds.length + " pasted");
+        e.preventDefault(); return;
+      }
+      if (e.key === "Delete" || e.key === "Backspace") {
+        if (!sel.length) return;
+        setEvents(evs => evs.filter(x => !sel.includes(x.id)));
+        setSelectedIds([]);
+        toast(sel.length + (sel.length === 1 ? " block deleted" : " blocks deleted"));
+        e.preventDefault(); return;
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [days, recurring]);
+
+  /* Esc closes whichever modal is open (the context menu handles its own) */
+  useEffect(() => {
+    if (!(editId || settingsOpen || rulesOpen || editTrayId || collision || cascade)) return;
+    const onEsc = (e) => {
+      if (e.key !== "Escape") return;
+      setEditId(null); setSettingsOpen(false); setRulesOpen(false); setEditTrayId(null); setCollision(null); setCascade(null); setActiveTier(0);
+    };
+    document.addEventListener("keydown", onEsc);
+    return () => document.removeEventListener("keydown", onEsc);
+  }, [editId, settingsOpen, rulesOpen, editTrayId, collision, cascade]);
+
+  function freeSlot(evList, iso, start, dur) {
+    const gs = C.gaps(evList, iso, null);
+    for (const g of gs) { const s = Math.max(g[0], start); if (g[1] - s >= dur) return C.snap(s); }
+    for (const g of gs) { if (g[1] - g[0] >= dur) return C.snap(g[0]); }
+    return C.clamp(start, 0, C.DAY_MIN - dur);
+  }
+
+  /* ---------- selection ---------- */
+  function selectEvent(id, e) {
+    if (id.startsWith("rule:")) { setRulesOpen(true); return; }   // tap sleep → edit routines
+    const additive = e && (e.shiftKey || e.metaKey || e.ctrlKey);
+    if (additive) { clickTrackRef.current = { id: null, t: 0 }; setSelectedIds(cur => cur.includes(id) ? cur.filter(x => x !== id) : [...cur, id]); return; }
+    const now = Date.now(); const ct = clickTrackRef.current;
+    const soloNow = selRef.current.length === 1 && selRef.current[0] === id;
+    /* deliberate second slow click on the same, already-selected block → rename */
+    if (ct.id === id && soloNow && now - ct.t >= 350 && now - ct.t <= 900) {
+      clickTrackRef.current = { id: null, t: 0 };
+      setEditingTitleId(id);
+      return;
+    }
+    clickTrackRef.current = { id, t: now };
+    setEditingTitleId(null);
+    setSelectedIds([id]);
+  }
+  function openEvent(id) { if (id.startsWith("rule:")) { setRulesOpen(true); return; } setEditId(id); }
+  const clearSel = () => { setSelectedIds([]); setEditingTitleId(null); };
+
+  /* ---------- event ops ---------- */
+  const commitTitle = (id, title) => { setEvents(evs => evs.map(x => x.id === id ? { ...x, title } : x)); toast("Renamed"); };
+  function onContextEvent(e, id) {
+    if (id.startsWith("rule:")) { setRulesOpen(true); return; }
+    if (!selRef.current.includes(id)) setSelectedIds([id]);
+    setCtx({ x: e.clientX, y: e.clientY, id });
+  }
+
+  function ctxAction(action, arg) {
+    const id = ctx.id; const ev = events.find(x => x.id === id);
+    const group = selRef.current.length > 1 && selRef.current.includes(id) ? selRef.current : [id];
+    if (action === "type") { setEvents(evs => evs.map(x => group.includes(x.id) ? { ...x, typeId: arg } : x)); setCtx(null); toast("Colour set · " + (typeMap[arg]?.name || "")); return; }
+    if (action === "rename") { setCtx(null); setSelectedIds([id]); setEditingTitleId(id); return; }
+    if (action === "edit") { setCtx(null); setEditId(id); return; }
+    if (action === "duplicate") {
+      const working = events.slice(); const newIds = [];
+      group.forEach(gid => { const g = events.find(x => x.id === gid); if (!g) return; const slot = freeSlot(working.concat(recurring), g.date, g.end, g.end - g.start); const ne = { ...g, id: C.uid("ev"), start: slot, end: slot + (g.end - g.start) }; working.push(ne); newIds.push(ne.id); });
+      setEvents(working); setSelectedIds(newIds); setCtx(null); toast("Duplicated");
+      return;
+    }
+    if (action === "tray") {
+      const items = group.map(gid => events.find(x => x.id === gid)).filter(Boolean).map(g => ({ id: C.uid("t"), title: g.title, duration: g.end - g.start, typeId: g.typeId, notes: g.notes }));
+      setTray(tr => [...tr, ...items]); setEvents(evs => evs.filter(x => !group.includes(x.id)));
+      setTrayHidden(false); setUnsortedCollapsed(false); glowTray(items.map(i => i.id));
+      setSelectedIds([]); setCtx(null);
+      toast(items.length === 1 ? '"' + items[0].title + '" parked' : items.length + " parked in tray");
+      return;
+    }
+    if (action === "delete") { setEvents(evs => evs.filter(x => !group.includes(x.id))); setSelectedIds([]); setCtx(null); toast(group.length === 1 ? "Deleted" : group.length + " deleted"); return; }
+    if (action === "split") {
+      const g = events.find(x => x.id === id);
+      const mid = C.snap(g.start + (g.end - g.start) / 2);
+      if (mid - g.start < C.MIN_DUR || g.end - mid < C.MIN_DUR) { toast("Too short to split"); setCtx(null); return; }
+      setEvents(evs => evs.flatMap(x => x.id === id
+        ? [{ ...x, end: mid }, { ...x, id: C.uid("ev"), start: mid }]
+        : [x]));
+      setCtx(null); toast("Split in two");
+      return;
+    }
+    if (action === "stretch") {
+      const after = events.concat(recurring).filter(e => e.date === ev.date && e.id !== id && e.start >= ev.end).sort((a, b) => a.start - b.start);
+      const limit = after.length ? after[0].start : C.DAY_MIN;
+      if (limit > ev.end) { setEvents(evs => evs.map(x => x.id === id ? { ...x, end: limit } : x)); toast("Stretched to " + C.fmtTime(limit)); }
+      else toast("No room to stretch");
+      setCtx(null); return;
+    }
+    if (action === "sweep") {
+      const n = events.filter(e => e.date === ev.date).length;
+      setEvents(evs => evs.filter(e => e.date !== ev.date));
+      setSelectedIds([]); setCtx(null);
+      toast("Swept " + n + (n === 1 ? " block" : " blocks") + " off that day");
+      return;
+    }
+  }
+
+  /* ---------- tray ops ---------- */
+  const addTrayBlock = () => {
+    const t = { id: C.uid("t"), title: "New block", duration: 60, typeId: types[0].id, notes: "" };
+    setTray(tr => [...tr, t]); setSelectedTrayId(t.id);
+    toast("Block added · green bands show where it sits");
+  };
+  const selectTray = (id) => setSelectedTrayId(cur => cur === id ? null : id);
+  const removeTray = (id) => { setTray(tr => tr.filter(x => x.id !== id)); if (selectedTrayId === id) setSelectedTrayId(null); };
+  const toggleTrayLock = (id) => setTray(tr => tr.map(x => x.id === id ? { ...x, locked: !x.locked } : x));
+  function consumeTray(d) { if (d.mode === "tray" && !d.trayItem.locked) { setTray(tr => tr.filter(x => x.id !== d.trayItem.id)); setSelectedTrayId(null); } }
+
+  /* ---------- tray sections ---------- */
+  const addSection = () => setTraySections(s => [...s, { id: C.uid("sec"), name: "New section", collapsed: false }]);
+  const renameSection = (id, name) => setTraySections(s => s.map(x => x.id === id ? { ...x, name } : x));
+  const toggleSection = (id) => setTraySections(s => s.map(x => x.id === id ? { ...x, collapsed: !x.collapsed } : x));
+  const deleteSection = (id) => { setTray(tr => tr.map(t => t.sectionId === id ? { ...t, sectionId: null } : t)); setTraySections(s => s.filter(x => x.id !== id)); toast("Section removed · blocks moved to Unsorted"); };
+
+  /* ---------- tray resize (drag left edge) ---------- */
+  function trayResizeStart(e) {
+    e.preventDefault();
+    const startX = e.clientX, startW = trayWidth;
+    const move = (ev) => setTrayWidth(C.clamp(startW + (startX - ev.clientX), 220, 560));
+    const up = () => { window.removeEventListener("pointermove", move); window.removeEventListener("pointerup", up); };
+    window.addEventListener("pointermove", move); window.addEventListener("pointerup", up);
+  }
+
+  /* ---------- fit bands ---------- */
+  const fitBands = useMemo(() => {
+    let dur = null;
+    if (selectedTrayId) { const t = tray.find(x => x.id === selectedTrayId); if (t) dur = t.duration; }
+    if (!dur && drag && dragRef.current && dragRef.current.mode === "tray") dur = dragRef.current.dur;
+    if (!dur) return null;
+    return days.map(d => ({ fit: C.fitBands(allEvents, d.iso, dur, null), noFit: C.noFitBands(allEvents, d.iso, dur, null) }));
+  }, [selectedTrayId, tray, allEvents, days, drag]);
+
+  /* keep the current-time line live — re-read the clock every 30s */
+  const [nowMin, setNowMin] = useState(() => { const n = new Date(); return n.getHours() * 60 + n.getMinutes(); });
+  useEffect(() => {
+    const id = setInterval(() => { const n = new Date(); setNowMin(n.getHours() * 60 + n.getMinutes()); }, 30000);
+    return () => clearInterval(id);
+  }, []);
+  const nowPos = useMemo(() => {
+    const di = days.findIndex(d => d.iso === todayIso);
+    if (di < 0) return null;
+    return { di, min: nowMin };
+  }, [days, todayIso, nowMin]);
+
+  const dragIds = drag && drag.moving ? drag.ids : [];
+
+  /* ---------- render ---------- */
+  const rangeLabel = viewMode === "year" ? ""
+    : viewMode === "month" ? C.MONTHS_FULL[monthAnchor.getMonth()]
+    : (days[0].month === days[6].month
+        ? `${days[0].month} ${days[0].dom} – ${days[6].dom}`
+        : `${days[0].month} ${days[0].dom} – ${days[6].month} ${days[6].dom}`);
+
+  return (
+    <div className="cal-app" style={{ "--gutter": "64px" }}>
+      <header className="cal-bar">
+        <div className="cal-brand">
+          <span className="cal-logo">Chronoblocks<b>·</b></span>
+          <button className={`cal-viewtoggle${viewMode === "month" ? " month" : ""}${viewMode === "year" ? " dim" : ""}`} onClick={toggleView}
+            title={`Switch to ${(viewMode === "month" ? "week" : "month")} view`}>
+            <span className="vt-ic">{viewMode === "month" ? "▤" : "▦"}</span>
+            <span className="vt-cur">{viewMode === "month" ? "Month" : "Week"}</span>
+            <span className="vt-swap">⇄</span>
+          </button>
+          <div className="cal-mini-wrap">
+            <button className={`cal-mini-btn${miniOpen ? " on" : ""}`} onClick={() => setMiniOpen(o => !o)} title="Jump to a date" aria-label="Jump to a date">
+              <svg className="cal-mini-ic" viewBox="0 0 24 24" aria-hidden="true">
+                <rect x="3.75" y="5.25" width="16.5" height="14.5" rx="2.5" />
+                <path d="M3.75 9.75 H20.25" />
+                <path d="M8 3.5 V6.5 M16 3.5 V6.5" />
+                <rect className="cal-mini-pip" x="10.6" y="12.4" width="2.8" height="2.8" rx=".7" />
+              </svg>
+            </button>
+            {miniOpen && <MiniMonth anchor={miniAnchor} todayIso={todayIso} weekIsos={weekIsos} events={events} typeMap={typeMap} onPick={pickDate} onClose={() => setMiniOpen(false)} />}
+          </div>
+          <button className={`cal-yr-toggle${viewMode === "year" ? " on" : ""}`} onClick={toggleYear} title="Year view (12 months)">YR</button>
+        </div>
+        <div className="cal-weeknav">
+          <button className="cal-nav-btn" onClick={goPrev} aria-label="Previous">‹</button>
+          <button className="cal-today-btn" onClick={goToday}>Today</button>
+          <button className="cal-nav-btn" onClick={goNext} aria-label="Next">›</button>
+        </div>
+        <div className="cal-range">
+          {rangeLabel && <span className="cr-label">{rangeLabel}</span>}
+          <button className="yr-btn" onClick={() => setYearPickerOpen(o => !o)} title="Pick a year">{yearShown}</button>
+          {yearPickerOpen && <YearPicker year={yearShown} onPick={jumpToYear} onClose={() => setYearPickerOpen(false)} />}
+        </div>
+        <div className="cal-bar-right">
+          <button className="cal-icon-btn" onClick={undo} disabled={!histState.canUndo} title="Undo (⌘/Ctrl Z)">↶</button>
+          <button className="cal-icon-btn" onClick={redo} disabled={!histState.canRedo} title="Redo (⌘/Ctrl ⇧ Z)">↷</button>
+          <button className="cal-icon-btn collapsible" onClick={() => setTheme(t => t === "dark" ? "light" : "dark")} title={theme === "dark" ? "Switch to light" : "Switch to dark"}><span className="ib-ic">{theme === "dark" ? "☀" : "☽"}</span><span className="ib-label">{theme === "dark" ? "Light" : "Dark"}</span></button>
+          <button className="cal-icon-btn collapsible" onClick={() => setRulesOpen(true)} title="Routines"><span className="ib-ic">↻</span><span className="ib-label">Routines</span></button>
+          <button className="cal-icon-btn collapsible" onClick={() => setSettingsOpen(true)} title="Types"><span className="ib-ic">⚙</span><span className="ib-label">Types</span></button>
+          <button className={`cal-icon-btn collapsible${!trayHidden && viewMode === "week" ? " on" : ""}`} onClick={() => setTrayHidden(h => !h)} disabled={viewMode === "month"} title={viewMode === "month" ? "Tray is available in week view" : "Toggle tray"}><span className="ib-ic">⬓</span><span className="ib-label">Tray</span></button>
+        </div>
+      </header>
+
+      <div className="cal-body">
+        <div className="cal-main">
+          {viewMode === "year" ? (
+            <YearGrid year={yearShown} todayIso={todayIso} events={events} typeMap={typeMap} weekIsos={weekIsos}
+              onPickDay={pickDate} onPickMonth={openMonth} />
+          ) : viewMode === "month" ? (
+            <MonthGrid weeks={monthWeeks} todayIso={todayIso} typeMap={typeMap} events={events}
+              onOpenDay={openDay} onOpenEvent={openEvent} onContextEvent={onContextEvent} />
+          ) : (
+            <React.Fragment>
+              <div className="cal-head" style={{ "--gutter": "64px" }}>
+                <div className="corner"></div>
+                {days.map(d => (
+                  <div key={d.iso} className={`cal-dayhead${d.iso === todayIso ? " is-today" : ""}`}>
+                    <span className="dow">{d.dow}</span>
+                    <span className="dom">{d.dom}</span>
+                  </div>
+                ))}
+              </div>
+              <WeekGrid
+                days={days} events={allEvents} typeMap={typeMap}
+                pxPerMin={C.PX_PER_MIN} gutter="64px"
+                scrollRef={scrollRef} colRefs={colRefs}
+                dragIds={dragIds} ghosts={ghosts} fitBands={fitBands} nowPos={nowPos} preview={preview} resolving={!!(collision || cascade)}
+                selectedIds={selectedIds} editingTitleId={editingTitleId} setEditingTitleId={setEditingTitleId}
+                onMoveStart={beginMove} onResizeStart={beginResize}
+                onSelectEvent={selectEvent} onOpenEvent={openEvent} onContextEvent={onContextEvent}
+                onTitleCommit={commitTitle}
+                onColPointerDown={onColPointerDown}
+              />
+            </React.Fragment>
+          )}
+        </div>
+
+        {viewMode === "week" && (
+          <Tray
+            tray={tray} traySections={traySections} typeMap={typeMap} hidden={trayHidden} width={trayWidth}
+            selectedTrayId={selectedTrayId} onSelectTray={selectTray}
+            glowIds={glowTrayIds}
+            onTrayPointerDown={beginTrayDrag} onRemove={removeTray} onAdd={addTrayBlock}
+            onToggleLock={toggleTrayLock} onEditTray={(id) => setEditTrayId(id)}
+            onAddSection={addSection} onRenameSection={renameSection} onDeleteSection={deleteSection} onToggleSection={toggleSection}
+            unsortedCollapsed={unsortedCollapsed} onToggleUnsorted={() => setUnsortedCollapsed(v => !v)}
+            dropSecId={drag && drag.overSecId}
+            onResizeStart={trayResizeStart}
+            dropArmed={drag && drag.armTray}
+          />
+        )}
+      </div>
+
+      {marquee && (
+        <div className="cal-marquee" style={{
+          left: Math.min(marquee.x0, marquee.x1), top: Math.min(marquee.y0, marquee.y1),
+          width: Math.abs(marquee.x1 - marquee.x0), height: Math.abs(marquee.y1 - marquee.y0)
+        }}></div>
+      )}
+
+      {resizeTip && (
+        <div className="cal-resize-tip" style={{ left: resizeTip.x + 16, top: resizeTip.y }}>
+          <b>{resizeTip.time}</b><span>{resizeTip.dur}</span>
+        </div>
+      )}
+
+      {ctx && <ContextMenu ctx={{ ...ctx, ev: events.find(x => x.id === ctx.id) }} types={types} typeMap={typeMap}
+        groupCount={selRef.current.length > 1 && selRef.current.includes(ctx.id) ? selRef.current.length : 1}
+        onClose={() => setCtx(null)} onAction={ctxAction} />}
+      {editId && <EditModal ev={events.find(x => x.id === editId)} days={days} types={types} typeMap={typeMap}
+        onClose={() => setEditId(null)}
+        onSave={(id, patch) => { setEvents(evs => evs.map(x => x.id === id ? { ...x, ...patch } : x)); setEditId(null); toast("Saved"); }}
+        onDelete={(id) => { setEvents(evs => evs.filter(x => x.id !== id)); setEditId(null); toast("Deleted"); }} />}
+      {settingsOpen && <SettingsModal types={types}
+        onClose={() => setSettingsOpen(false)}
+        onSave={(rows) => { setTypes(rows); setSettingsOpen(false); toast("Types saved"); }}
+        onReset={() => { const s = C.resetSeed(); setEvents(s.events); setTypes(s.types); setTray(s.tray); setRules(s.rules || C.DEFAULT_RULES); setTraySections(s.traySections || []); setWeekOffset(0); setSettingsOpen(false); toast("Reset to sample week"); }} />}
+      {rulesOpen && <RulesModal rules={rules} types={types}
+        onClose={() => setRulesOpen(false)}
+        onSave={(rows) => { setRules(rows); setRulesOpen(false); toast("Routines saved"); }} />}
+      {editTrayId && <TrayEditModal item={tray.find(x => x.id === editTrayId)} types={types} sections={traySections}
+        onClose={() => setEditTrayId(null)}
+        onSave={(id, patch) => { setTray(tr => tr.map(x => x.id === id ? { ...x, ...patch } : x)); setEditTrayId(null); toast("Tray block saved"); }}
+        onDelete={(id) => { removeTray(id); setEditTrayId(null); toast("Removed from tray"); }} />}
+      {collision && <CollisionModal collision={collision} at={collision.at ? { ...collision.at, tierOffset: 0, pairExtent: cascade ? 562 : undefined } : null} active={activeTier === 0} dim={!!cascade && activeTier !== 0} onActivate={() => goToTier(0)} onClose={() => { setCollision(null); setCascade(null); setActiveTier(0); setPreview(null); }} onChoose={collision.apply} onPreview={previewCollision} onPreviewEnd={clearPreview} />}
+      {cascade && <ScootchStepModal key={"casc" + cascade.depth + "-" + cascade.task.moverId} cascade={cascade} active={activeTier === 1} dim={activeTier !== 1} onActivate={() => goToTier(1)} at={resolveAtRef.current ? { ...resolveAtRef.current, tierOffset: 286, pairExtent: 562 } : null} onPushNext={cascadePushNext} onShrink={cascadeShrink} onCancel={() => { setCascade(null); setCollision(null); setActiveTier(0); setPreview(null); }} onPreview={previewCascade} onPreviewEnd={clearPreview} />}
+
+      <Toasts toasts={toasts} />
+
+      {helpOpen && viewMode === "week" && (
+        <div className="cal-help">
+          <span className="ch-x" onClick={() => setHelpOpen(false)}>✕</span>
+          <h4>How it moves</h4>
+          <b>Drag middle</b> to move · snaps to 15m<br />
+          <b>Drag edges</b> to resize (time shown)<br />
+          <b>Drag empty space</b> to box-select · <b>move/copy</b> as a group<br />
+          <b>⌘/Ctrl C / V</b> copy &amp; paste · <b>Del</b> removes<br />
+          <b>⌘/Ctrl Z</b> undo · <b>⇧Z</b> redo<br />
+          <b>Double-click</b> edit · <b>Right-click</b> colours &amp; actions<br />
+          <b>Drag to tray</b> to park · select a tray block to see where it sits
+        </div>
+      )}
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<CalendarApp />);

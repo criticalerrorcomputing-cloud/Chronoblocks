@@ -1,0 +1,15 @@
+# Leftover CEC theme pages — not part of Chronoblocks
+_unrelated/
+
+# Generated preview thumbnail
+.thumbnail
+
+# Local Claude Code settings (launch.json is kept; local overrides are not)
+.claude/settings.local.json
+.claude/settings.json
+
+# OS / editor cruft
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.swp
