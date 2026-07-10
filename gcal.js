@@ -69,11 +69,19 @@
       else return { skip: "multi-day", id: ev.id, title, start: st.dateTime, end: en.dateTime };
     }
     if (endMin <= startMin) endMin = Math.min(DAY_MIN, startMin + (C ? C.MIN_DUR : 15));
+    /* a MEETING = other humans are involved (attendees besides you, or someone
+       else's event you were invited to). Meetings become resolver WALLS — no
+       side-effect rescheduling; only a deliberate direct drag can move them.
+       Your own solo events stay fully scootchable (the Sync click is the gate
+       before anything reaches Google). */
+    const meeting = (Array.isArray(ev.attendees) && ev.attendees.some(a => a && !a.self)) ||
+      (ev.organizer && ev.organizer.self === false);
     return {
       block: {
         id: ev.id, date, start: startMin, end: endMin,
         title, typeId: opts.typeId || null, notes: ev.description || "",
-        gid: ev.id, gcalId: opts.calendarId || "primary", etag: ev.etag, tz: st.timeZone || localTz()
+        gid: ev.id, gcalId: opts.calendarId || "primary", etag: ev.etag, tz: st.timeZone || localTz(),
+        meeting: !!meeting
       }
     };
   }

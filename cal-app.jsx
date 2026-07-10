@@ -240,7 +240,7 @@ function CalendarApp() {
   /* strip Google linkage from a block that's becoming a NEW local block (clones,
      splits) — a copy carrying the original's gid would make Sync PATCH the REAL
      Google event with the copy's data */
-  const delink = (e) => { const { gcal, gid, gcalId, etag, gBase, locked, tz, ...rest } = e; return rest; };
+  const delink = (e) => { const { gcal, gid, gcalId, etag, gBase, locked, tz, meeting, ...rest } = e; return rest; };
 
   async function refreshGcal() {
     const G = window.GCAL; if (!G) return { count: 0, skipped: 0, range: "" };
@@ -255,7 +255,11 @@ function CalendarApp() {
       timeMin: first.toISOString(), timeMax: last.toISOString(),
       shown: blocks.map(b => b.date + " " + b.title), skipped: skipped.map(s => s.skip + ": " + (s.title || ""))
     });
-    const pulled = blocks.map(b => ({ ...b, gcal: true, locked: true, gBase: { date: b.date, start: b.start, end: b.end, title: b.title, notes: b.notes || "" } }));
+    /* WALLS are only real MEETINGS (other attendees / someone else's event) —
+       those the resolver must never reschedule as a side effect. Your own solo
+       Google events stay fully scootchable; the Sync click is the approval
+       gate before any change reaches Google. */
+    const pulled = blocks.map(b => ({ ...b, gcal: true, locked: !!b.meeting, gBase: { date: b.date, start: b.start, end: b.end, title: b.title, notes: b.notes || "" } }));
     /* merge rules:
        - clean local copy → take the fresh Google copy
        - DIRTY local copy → keep the user's unsynced edit, but adopt Google's
@@ -270,7 +274,7 @@ function CalendarApp() {
     setEvents(prev => {
       const local = {}; prev.forEach(e => { if (e.gcal) local[e.gid] = e; });
       const nonGcal = prev.filter(e => !e.gcal);
-      const merged = pulled.map(p => { const l = local[p.gid]; return (l && gDirty(l)) ? { ...l, locked: true, etag: p.etag } : p; });
+      const merged = pulled.map(p => { const l = local[p.gid]; return (l && gDirty(l)) ? { ...l, locked: !!p.locked, meeting: !!p.meeting, etag: p.etag } : p; });
       const pulledIds = new Set(pulled.map(p => p.gid));
       /* absent from the pull but dated INSIDE the pulled week = deleted on
          Google → let it go (unless the user has unsynced edits on it) */
@@ -305,12 +309,26 @@ function CalendarApp() {
     setEvents(prev => prev.filter(e => !e.gcal));   // drop the local Google copies
     setGcalOn(false); toast("Disconnected from Google (local copies removed)");
   }
-  /* push every unsynced local edit to Google (updates only — moves/edits/renames
-     of existing events; creates & deletes come later). etag guards each write. */
+  /* push every unsynced local change to Google: PATCHes for edited Google
+     events, INSERTs for blocks that don't exist on Google yet — the full
+     "everything on the board lives on your calendar" model. Creates are
+     confirmed first (they're new events on the user's REAL calendar);
+     etag guards every update. Deletes still happen Google-side. */
   async function syncGcal() {
     const G = window.GCAL; if (!G) return;
     const dirty = eventsRef.current.filter(gDirty);
-    if (!dirty.length) { toast("Nothing to sync — move a Google block first"); return; }
+    let creates = eventsRef.current.filter(e => !e.gcal);
+    if (!dirty.length && !creates.length) { toast("Nothing to sync — everything matches Google"); return; }
+    /* creating events on the real calendar needs explicit consent — name them */
+    if (creates.length) {
+      const names = creates.slice(0, 8).map(e => `  • ${e.title} (${e.date} ${C.fmtTime(e.start)})`).join("\n");
+      const yes = window.confirm(`Sync will CREATE ${creates.length} new event${creates.length === 1 ? "" : "s"} on your Google Calendar:\n\n${names}${creates.length > 8 ? `\n  …and ${creates.length - 8} more` : ""}\n\n${dirty.length ? `(plus ${dirty.length} update${dirty.length === 1 ? "" : "s"} to existing events)\n\n` : ""}Create them?`);
+      if (!yes) {
+        creates = [];
+        if (!dirty.length) { toast("Sync cancelled"); return; }
+        toast("Skipping new events — pushing updates only");
+      }
+    }
     setGcalBusy(true);
     try {
       /* token may have lapsed while the tab sat idle — reconnect first (silent
@@ -320,7 +338,7 @@ function CalendarApp() {
         catch (e1) { await G.connect({ interactive: true }); }
         setGcalOn(true);
       }
-      let ok = 0, fail = 0, conflict = 0, authLost = false;
+      let ok = 0, made = 0, fail = 0, conflict = 0, authLost = false;
       for (const e of dirty) {
         try {
           const updated = await G.patchEvent(e);
@@ -337,8 +355,29 @@ function CalendarApp() {
           if (/(^|\D)412(\D|$)/.test(msg)) conflict++; else fail++;
         }
       }
-      if (authLost) { setGcalOn(false); toast(`Synced ${ok} — then the Google session expired. Reconnect and Sync again.`); return; }
-      toast(`Synced ${ok} to Google${conflict ? `, ${conflict} changed remotely — refresh, then re-sync` : ""}${fail ? `, ${fail} failed` : ""}`);
+      for (const e of (authLost ? [] : creates)) {
+        try {
+          const created = await G.insertEvent(e);
+          if (!created || !created.id) { fail++; continue; }
+          /* adopt the Google identity — the block is now a first-class linked
+             event (solo, so NOT a wall) and future edits PATCH it */
+          histRef.current.applying = true;
+          const adopt = { gcal: true, gid: created.id, gcalId: "primary", etag: created.etag, meeting: false, locked: false,
+            gBase: { date: e.date, start: e.start, end: e.end, title: e.title, notes: e.notes || "" } };
+          eventsRef.current = eventsRef.current.map(x => x.id === e.id ? { ...x, ...adopt } : x);
+          setEvents(prev => prev.map(x => x.id === e.id ? { ...x, ...adopt } : x));
+          made++;
+        } catch (err) {
+          const msg = String(err && err.message);
+          if (/expired|Not connected/i.test(msg)) { authLost = true; break; }
+          fail++;
+        }
+      }
+      if (authLost) { setGcalOn(false); toast(`Synced ${ok + made} — then the Google session expired. Reconnect and Sync again.`); return; }
+      const bits = [];
+      if (ok) bits.push(`${ok} updated`);
+      if (made) bits.push(`${made} created`);
+      toast(`Google: ${bits.length ? bits.join(" · ") : "nothing pushed"}${conflict ? ` · ${conflict} changed remotely — refresh, then re-sync` : ""}${fail ? ` · ${fail} failed` : ""}`);
     } catch (e) {
       toast("Google connect failed: " + (e.message || e));
     } finally { setGcalBusy(false); }
@@ -1601,11 +1640,16 @@ function CalendarApp() {
         ? `${days[0].month} ${days[0].dom} – ${days[6].dom}`
         : `${days[0].month} ${days[0].dom} – ${days[6].month} ${days[6].dom}`);
 
-  /* unsynced Google edits — counts DIRTY BLOCKS (one PATCH each), not edits:
-     three tweaks to the same meeting = 1. Counted even while disconnected. */
+  /* unsynced work = edited Google events (one PATCH each — three tweaks to the
+     same meeting count once) + local blocks that don't exist on Google yet
+     (INSERTed on Sync, after a confirm). Creates only count while connected. */
   const gcalDirtyList = events.filter(gDirty);
-  const gcalDirty = gcalDirtyList.length;
-  const gcalDirtyNames = gcalDirtyList.slice(0, 6).map(e => `"${e.title}" (${e.date.slice(5)} ${C.fmtTime(e.start)})`).join(", ") + (gcalDirty > 6 ? ` +${gcalDirty - 6} more` : "");
+  const gcalCreatesList = gcalOn ? events.filter(e => !e.gcal) : [];
+  const gcalDirty = gcalDirtyList.length + gcalCreatesList.length;
+  const gcalDirtyNames = [
+    gcalDirtyList.length ? `update ${gcalDirtyList.slice(0, 5).map(e => `"${e.title}"`).join(", ")}${gcalDirtyList.length > 5 ? ` +${gcalDirtyList.length - 5}` : ""}` : "",
+    gcalCreatesList.length ? `create ${gcalCreatesList.slice(0, 5).map(e => `"${e.title}"`).join(", ")}${gcalCreatesList.length > 5 ? ` +${gcalCreatesList.length - 5}` : ""}` : "",
+  ].filter(Boolean).join(" · ");
 
   return (
     <div className="cal-app" style={{ "--gutter": "64px" }}>
@@ -1653,7 +1697,7 @@ function CalendarApp() {
             <span className="ib-ic">{gcalBusy ? "…" : "G"}</span><span className="ib-label">{gcalOn ? "Google ✓" : "Google"}</span>
           </button>
           {(gcalOn || gcalDirty > 0) && <button className={`cal-icon-btn collapsible${gcalDirty ? " on" : ""}`} onClick={syncGcal} disabled={gcalBusy || !gcalDirty}
-            title={gcalDirty ? `Push ${gcalDirty} edited Google event${gcalDirty === 1 ? "" : "s"}: ${gcalDirtyNames} — several edits to one event still count as 1. Local blocks don't sync to Google (yet).` : "No unsynced Google edits"}>
+            title={gcalDirty ? `Sync will ${gcalDirtyNames}. New events are confirmed before anything is created on your real calendar.` : "Everything matches Google"}>
             <span className="ib-ic">⇧</span><span className="ib-label">{gcalDirty ? `Sync ${gcalDirty}` : "Synced"}</span>
           </button>}
           <button className="cal-icon-btn collapsible" onClick={() => setTheme(t => t === "dark" ? "light" : "dark")} title={theme === "dark" ? "Switch to light" : "Switch to dark"}><span className="ib-ic">{theme === "dark" ? "☀" : "☽"}</span><span className="ib-label">{theme === "dark" ? "Light" : "Dark"}</span></button>

@@ -29,7 +29,7 @@ function EventBlock({ ev, type, top, height, pvCls, onMoveStart, onResizeStart, 
   return (
     <div
       data-evid={ev.id}
-      className={`cal-ev${selected ? " selected" : ""}${compact ? " compact" : ""}${tiny ? " tiny" : ""}${dimmed ? " dragging" : ""}${ev.recurring ? " recurring" : ""}${ev.gcal ? " gcal" : ""}${gdirty ? " gdirty" : ""}${pvCls || ""}`}
+      className={`cal-ev${selected ? " selected" : ""}${compact ? " compact" : ""}${tiny ? " tiny" : ""}${dimmed ? " dragging" : ""}${ev.recurring ? " recurring" : ""}${ev.gcal ? " gcal" : ""}${ev.meeting ? " meeting" : ""}${gdirty ? " gdirty" : ""}${pvCls || ""}`}
       style={{ top, height, "--ev": type.color }}
       onPointerDown={(e) => { if (ev.recurring) return; if (e.target.classList.contains("cal-ev-handle")) return; if (editingTitle) return; onMoveStart(e, ev); }}
       onClick={(e) => { e.stopPropagation(); onSelect(ev.id, e); }}
@@ -48,7 +48,7 @@ function EventBlock({ ev, type, top, height, pvCls, onMoveStart, onResizeStart, 
         />
       ) : (
         <div className="cal-ev-title"
-          title={ev.gcal ? "Linked to Google Calendar — move/edit freely, then Sync to push" : ev.recurring ? "Repeating block — edit via Routines" : "Two slow clicks to rename"}>
+          title={ev.gcal ? (ev.meeting ? "Meeting with others — the resolver won't move it; drag it yourself, then Sync" : "Linked to Google Calendar — move/edit freely, then Sync to push") : ev.recurring ? "Repeating block — edit via Routines" : "Two slow clicks to rename"}>
           {ev.title}
         </div>
       )}

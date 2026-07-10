@@ -626,7 +626,7 @@
   function stripGcal(ev) {
     if (!ev || !ev.gcal) return ev;
     const c = { ...ev };
-    delete c.gcal; delete c.gid; delete c.gcalId; delete c.etag; delete c.gBase; delete c.locked; delete c.tz;
+    delete c.gcal; delete c.gid; delete c.gcalId; delete c.etag; delete c.gBase; delete c.locked; delete c.tz; delete c.meeting;
     return c;
   }
   /* one shared dirty predicate — the grid's amber paint and the Sync badge

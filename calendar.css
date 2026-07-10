@@ -992,3 +992,7 @@ input[type="color"]:focus-visible { outline: 2px solid var(--accent-line); outli
       color-mix(in srgb, var(--ev) 55%, var(--tile-hi)) 0 7px,
       color-mix(in srgb, var(--ev) 40%, var(--tile-hi)) 7px 14px);
 }
+
+/* Google MEETINGS (other attendees) — resolver walls; badge them so the user
+   knows why the resolver routes around them */
+.cal-ev.gcal.meeting .cal-ev-title::after { content: " 👥"; font-size: 10px; opacity: .75; }
