@@ -10,6 +10,7 @@ function EventBlock({ ev, type, top, height, pvCls, onMoveStart, onResizeStart, 
   const C = window.CHRONO;
   const compact = height < 34;
   const tiny = height < 50;
+  const gdirty = !!ev.gcal && !!ev.gBase && (ev.start !== ev.gBase.start || ev.end !== ev.gBase.end || ev.date !== ev.gBase.date || ev.title !== ev.gBase.title);
   const [draft, setDraft] = useGState(ev.title);
   const doneRef = useGRef(false);
   useGEffect(() => { setDraft(ev.title); doneRef.current = false; }, [ev.title, editingTitle]);
@@ -28,7 +29,7 @@ function EventBlock({ ev, type, top, height, pvCls, onMoveStart, onResizeStart, 
   return (
     <div
       data-evid={ev.id}
-      className={`cal-ev${selected ? " selected" : ""}${compact ? " compact" : ""}${tiny ? " tiny" : ""}${dimmed ? " dragging" : ""}${ev.recurring ? " recurring" : ""}${pvCls || ""}`}
+      className={`cal-ev${selected ? " selected" : ""}${compact ? " compact" : ""}${tiny ? " tiny" : ""}${dimmed ? " dragging" : ""}${ev.recurring ? " recurring" : ""}${ev.gcal ? " gcal" : ""}${gdirty ? " gdirty" : ""}${pvCls || ""}`}
       style={{ top, height, "--ev": type.color }}
       onPointerDown={(e) => { if (ev.recurring) return; if (e.target.classList.contains("cal-ev-handle")) return; if (editingTitle) return; onMoveStart(e, ev); }}
       onClick={(e) => { e.stopPropagation(); onSelect(ev.id, e); }}
@@ -47,7 +48,7 @@ function EventBlock({ ev, type, top, height, pvCls, onMoveStart, onResizeStart, 
         />
       ) : (
         <div className="cal-ev-title"
-          title={ev.recurring ? "Repeating block — edit via Routines" : "Two slow clicks to rename"}>
+          title={ev.gcal ? "Linked to Google Calendar — move/edit freely, then Sync to push" : ev.recurring ? "Repeating block — edit via Routines" : "Two slow clicks to rename"}>
           {ev.title}
         </div>
       )}

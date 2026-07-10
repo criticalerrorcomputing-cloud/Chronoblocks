@@ -549,6 +549,42 @@
   }
   function resetSeed() { try { localStorage.removeItem(KEY); } catch (e) {} return load(); }
 
+  /* ---- portable file save / open (a JSON the user keeps on disk) ---- */
+  /* Google-linkage fields never travel through files: an imported gid/etag from
+     another machine/account/point-in-time would make Sync PATCH the wrong (or a
+     stale) real event. Files carry plain local blocks; the link re-establishes
+     itself on the next live pull. */
+  function stripGcal(ev) {
+    if (!ev || !ev.gcal) return ev;
+    const c = { ...ev };
+    delete c.gcal; delete c.gid; delete c.gcalId; delete c.etag; delete c.gBase; delete c.locked; delete c.tz;
+    return c;
+  }
+  function exportState(state) {
+    return JSON.stringify({
+      app: "chronoblocks", version: 1, savedAt: new Date().toISOString(),
+      state: {
+        events: (state.events || []).map(stripGcal), types: state.types, tray: state.tray,
+        rules: state.rules, traySections: state.traySections, weekOffset: state.weekOffset
+      }
+    }, null, 2);
+  }
+  /* accept a wrapped { state } file or a bare state object; backfill defaults
+     the same way load() does. Throws if it isn't a Chronoblocks save. */
+  function parseImport(text) {
+    const raw = JSON.parse(text);
+    const s = raw && raw.state ? raw.state : raw;
+    if (!s || !Array.isArray(s.events)) throw new Error("not a Chronoblocks save");
+    s.events = s.events.map(stripGcal);          // older files may still carry linkage — never import it
+    s.types = Array.isArray(s.types) ? s.types : DEFAULT_TYPES.map(t => ({ ...t }));
+    for (const dt of DEFAULT_TYPES) if (!s.types.some(t => t.id === dt.id)) s.types.push({ ...dt });
+    s.tray = Array.isArray(s.tray) ? s.tray : [];
+    s.rules = Array.isArray(s.rules) ? s.rules : DEFAULT_RULES.map(r => ({ ...r }));
+    s.traySections = Array.isArray(s.traySections) ? s.traySections : [];
+    s.weekOffset = s.weekOffset || 0;
+    return s;
+  }
+
   const uid = (p) => p + Math.random().toString(36).slice(2, 8) + Date.now().toString(36).slice(-3);
 
   window.CHRONO = {
@@ -557,6 +593,6 @@
     isoOf, mondayOf, weekDates, addWeeks, addMonths, dateFromIso, monthMatrix,
     overlaps, dayEvents, isFree, gaps, fitBands, noFitBands, resizeBound, resolveDrop, scootchConflict,
     ruleMatches, ruleCodeError, recurringFor,
-    DEFAULT_TYPES, DEFAULT_RULES, seedEvents, load, save, resetSeed, uid
+    DEFAULT_TYPES, DEFAULT_RULES, seedEvents, load, save, resetSeed, exportState, parseImport, uid
   };
 })();

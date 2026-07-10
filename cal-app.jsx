@@ -39,6 +39,8 @@ function CalendarApp() {
   const [preview, setPreview] = useState(null);   // { iso, moves } shadow preview for the hovered resolver option
   const [toasts, setToasts] = useState([]);
   const [trayHidden, setTrayHidden] = useState(false);
+  const [gcalOn, setGcalOn] = useState(false);
+  const [gcalBusy, setGcalBusy] = useState(false);
   const [helpOpen, setHelpOpen] = useState(() => { try { return localStorage.getItem("cb-help") !== "0"; } catch (e) { return true; } });
   useEffect(() => { try { localStorage.setItem("cb-help", helpOpen ? "1" : "0"); } catch (e) {} }, [helpOpen]);
 
@@ -58,6 +60,7 @@ function CalendarApp() {
   const selRef = useRef([]);
   const clickTrackRef = useRef({ id: null, t: 0 });
   const resolveAtRef = useRef(null);   // where to anchor the resolve popover (last drop point)
+  const fileInputRef = useRef(null);   // hidden <input type=file> for "Open a saved calendar"
   function glowTray(ids) { setGlowTrayIds(ids); setTimeout(() => setGlowTrayIds(g => g.filter(x => !ids.includes(x))), 3500); }
   useEffect(() => { selRef.current = selectedIds; }, [selectedIds]);
 
@@ -158,6 +161,176 @@ function CalendarApp() {
 
   useEffect(() => { C.save({ events, types, tray, rules, traySections, weekOffset }); }, [events, types, tray, rules, traySections, weekOffset]);
   useEffect(() => { try { localStorage.setItem("cb-tray-w", String(trayWidth)); } catch (e) {} }, [trayWidth]);
+
+  /* ---- portable save/open: download the whole calendar as a JSON file and
+     load it back later. Opening replaces the board; Undo restores it (the
+     history effect records events+tray on the swap). ---- */
+  function saveToFile() {
+    const text = C.exportState({ events, types, tray, rules, traySections, weekOffset });
+    const url = URL.createObjectURL(new Blob([text], { type: "application/json" }));
+    const a = document.createElement("a");
+    const d = new Date(), p = n => String(n).padStart(2, "0");
+    a.href = url;
+    a.download = `chronoblocks-${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}.json`;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 0);
+    toast("Saved calendar to file");
+  }
+  function openFromFile(e) {
+    const file = e.target.files && e.target.files[0];
+    e.target.value = "";                              // allow re-picking the same file later
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      let s;
+      try { s = C.parseImport(String(reader.result)); }
+      catch (err) { toast("Couldn't open — not a Chronoblocks save file"); return; }
+      /* an opened file is a different board — drop the Google link so the
+         next pull can't merge a foreign snapshot onto the live calendar */
+      if (window.GCAL) window.GCAL.disconnect();
+      try { localStorage.removeItem("gcal-connected"); } catch (e2) {}
+      setGcalOn(false);
+      setEvents(s.events); setTray(s.tray); setTypes(s.types);
+      setRules(s.rules); setTraySections(s.traySections); setWeekOffset(s.weekOffset);
+      setSelectedIds([]); setCollision(null); setCascade(null); setActiveTier(0); setPreview(null);
+      toast(`Opened "${file.name}" — Undo restores your previous blocks`);
+    };
+    reader.onerror = () => toast("Couldn't read that file");
+    reader.readAsText(file);
+  }
+
+  /* ---- Google Calendar (two-way: pull + explicit Sync push) ----
+     Pulled events live in the normal editable `events` state, tagged
+     {gcal, gid, gcalId, etag, gBase, locked}. `locked` makes the RESOLVER
+     treat them as immovable walls — placing a local block can never
+     reschedule someone's real meeting as a side effect. Direct drags of
+     the Google block itself still work (only `recurring` blocks refuse to
+     drag); an edit marks it dirty (amber) until the user clicks Sync. */
+  const GCAL_ID = "511353725934-ffpj551sb0bq4cb4i3mbngijck5m4cdd.apps.googleusercontent.com";
+  /* a Google-linked block is "dirty" (needs pushing) when it's moved/edited away
+     from gBase — the snapshot of its last-synced Google state */
+  const gDirty = (e) => !!e.gcal && !!e.gBase && (e.date !== e.gBase.date || e.start !== e.gBase.start || e.end !== e.gBase.end || e.title !== e.gBase.title || (e.notes || "") !== (e.gBase.notes || ""));
+  /* strip Google linkage from a block that's becoming a NEW local block (clones,
+     splits) — a copy carrying the original's gid would make Sync PATCH the REAL
+     Google event with the copy's data */
+  const delink = (e) => { const { gcal, gid, gcalId, etag, gBase, locked, tz, ...rest } = e; return rest; };
+
+  async function refreshGcal() {
+    const G = window.GCAL; if (!G) return { count: 0, skipped: 0, range: "" };
+    const first = new Date(days[0].iso + "T00:00:00");
+    const last = new Date(days[days.length - 1].iso + "T00:00:00"); last.setDate(last.getDate() + 1);
+    const { blocks, skipped } = await G.listRange(first.toISOString(), last.toISOString());
+    const range = days[0].iso + " → " + days[days.length - 1].iso;
+    console.log("[gcal] pulled for " + range, {
+      timeMin: first.toISOString(), timeMax: last.toISOString(),
+      shown: blocks.map(b => b.date + " " + b.title), skipped: skipped.map(s => s.skip + ": " + (s.title || ""))
+    });
+    const pulled = blocks.map(b => ({ ...b, gcal: true, locked: true, gBase: { date: b.date, start: b.start, end: b.end, title: b.title, notes: b.notes || "" } }));
+    /* merge rules:
+       - clean local copy → take the fresh Google copy
+       - DIRTY local copy → keep the user's unsynced edit, but adopt Google's
+         CURRENT etag so a 412'd push can succeed after this refresh (keeping
+         the old etag would deadlock Sync forever)
+       - gcal events NOT in this pull (other weeks, or moved out of range) →
+         carry them forward untouched; dropping them would silently destroy
+         unsynced edits made on other weeks */
+    setEvents(prev => {
+      const local = {}; prev.forEach(e => { if (e.gcal) local[e.gid] = e; });
+      const nonGcal = prev.filter(e => !e.gcal);
+      const merged = pulled.map(p => { const l = local[p.gid]; return (l && gDirty(l)) ? { ...l, locked: true, etag: p.etag } : p; });
+      const pulledIds = new Set(pulled.map(p => p.gid));
+      /* absent from the pull but dated INSIDE the pulled week = deleted on
+         Google → let it go (unless the user has unsynced edits on it) */
+      const inRange = (e) => e.date >= days[0].iso && e.date <= days[days.length - 1].iso;
+      const carried = prev.filter(e => e.gcal && !pulledIds.has(e.gid) && (!inRange(e) || gDirty(e)));
+      return nonGcal.concat(merged).concat(carried);
+    });
+    return { count: blocks.length, skipped: skipped.length, range };
+  }
+  async function connectGcal() {
+    const G = window.GCAL;
+    if (!G) { toast("Google library not loaded — check your connection"); return; }
+    if (gcalOn) {                                   // already connected → this is a refresh
+      try { const r = await refreshGcal(); toast(`${r.range}: ${r.count} shown${r.skipped ? `, ${r.skipped} skipped` : ""}`); }
+      catch (e) { toast("Google: " + (e.message || e)); }
+      return;
+    }
+    setGcalBusy(true);
+    try {
+      await G.connect({ interactive: true });
+      try { localStorage.setItem("gcal-connected", "1"); } catch (e) {}
+      const r = await refreshGcal();
+      setGcalOn(true);
+      toast(`Connected · ${r.range}: ${r.count} shown${r.skipped ? `, ${r.skipped} skipped (all-day/multi-day)` : ""}`);
+    } catch (e) {
+      toast("Google connect failed: " + (e.message || e));
+    } finally { setGcalBusy(false); }
+  }
+  function disconnectGcal() {
+    if (window.GCAL) window.GCAL.disconnect();
+    try { localStorage.removeItem("gcal-connected"); } catch (e) {}
+    setEvents(prev => prev.filter(e => !e.gcal));   // drop the local Google copies
+    setGcalOn(false); toast("Disconnected from Google (local copies removed)");
+  }
+  /* push every unsynced local edit to Google (updates only — moves/edits/renames
+     of existing events; creates & deletes come later). etag guards each write. */
+  async function syncGcal() {
+    const G = window.GCAL; if (!G) return;
+    const dirty = eventsRef.current.filter(gDirty);
+    if (!dirty.length) { toast("Nothing to sync — move a Google block first"); return; }
+    setGcalBusy(true);
+    try {
+      /* token may have lapsed while the tab sat idle — reconnect first (silent
+         when possible; this runs inside the click gesture so a popup is OK) */
+      if (!G.connected()) {
+        try { await G.connect({ interactive: false }); }
+        catch (e1) { await G.connect({ interactive: true }); }
+        setGcalOn(true);
+      }
+      let ok = 0, fail = 0, conflict = 0, authLost = false;
+      for (const e of dirty) {
+        try {
+          const updated = await G.patchEvent(e);
+          /* bookkeeping-only write (etag/gBase) — mark it `applying` so the
+             undo history does NOT record it; undoing a sync would revive a
+             stale etag and deadlock every later push with 412s */
+          histRef.current.applying = true;
+          // baseline = what we PUSHED, so an edit made mid-sync stays flagged unsynced
+          setEvents(prev => prev.map(x => x.id === e.id ? { ...x, etag: (updated && updated.etag) || x.etag, gBase: { date: e.date, start: e.start, end: e.end, title: e.title, notes: e.notes || "" } } : x));
+          ok++;
+        } catch (err) {
+          const msg = String(err && err.message);
+          if (/expired|Not connected/i.test(msg)) { authLost = true; break; }   // token died mid-batch — stop, don't cascade failures
+          if (/(^|\D)412(\D|$)/.test(msg)) conflict++; else fail++;
+        }
+      }
+      if (authLost) { setGcalOn(false); toast(`Synced ${ok} — then the Google session expired. Reconnect and Sync again.`); return; }
+      toast(`Synced ${ok} to Google${conflict ? `, ${conflict} changed remotely — refresh, then re-sync` : ""}${fail ? `, ${fail} failed` : ""}`);
+    } catch (e) {
+      toast("Google connect failed: " + (e.message || e));
+    } finally { setGcalBusy(false); }
+  }
+  /* re-pull when the visible week changes while connected */
+  useEffect(() => { if (gcalOn) refreshGcal().catch(() => {}); /* eslint-disable-next-line */ }, [weekOffset]);
+  /* on load: reuse a stored token, or SILENTLY re-grant (no popup) if we were
+     connected before — so refreshes don't re-auth */
+  useEffect(() => {
+    const G = window.GCAL; if (!G) return;
+    G.init(GCAL_ID);
+    let cancelled = false;
+    const go = async () => {
+      try {
+        if (G.connected()) { if (!cancelled) { setGcalOn(true); await refreshGcal(); } return; }
+        if (localStorage.getItem("gcal-connected") === "1") {
+          await G.connect({ interactive: false });          // silent — no popup
+          if (!cancelled) { setGcalOn(true); await refreshGcal(); }
+        }
+      } catch (e) { /* stay disconnected; the Connect button still works */ }
+    };
+    G.whenReady(go);
+    return () => { cancelled = true; };
+    /* eslint-disable-next-line */
+  }, []);
 
   useEffect(() => {
     const go = () => { if (scrollRef.current) scrollRef.current.scrollTop = 7 * 60 * C.PX_PER_MIN - 40; };
@@ -392,6 +565,7 @@ function CalendarApp() {
     if (d.overTray) {
       if (d.mode === "move") {
         const ev = events.find(x => x.id === d.id);
+        if (ev && ev.gcal) { toast("Google events can't be stashed — they'd re-appear on the next refresh"); return; }
         if (ev) {
           const dur = ev.end - ev.start;
           /* if it's an unaltered copy of a locked tray block that's still
@@ -755,9 +929,11 @@ function CalendarApp() {
       }
       if (e.key === "Delete" || e.key === "Backspace") {
         if (!sel.length) return;
-        setEvents(evs => evs.filter(x => !sel.includes(x.id)));
+        const kill = sel.filter(id => { const g = eventsRef.current.find(x => x.id === id); return g && !g.gcal; });
+        const skippedG = sel.length - kill.length;
+        if (kill.length) setEvents(evs => evs.filter(x => !kill.includes(x.id)));
         setSelectedIds([]);
-        toast(sel.length + (sel.length === 1 ? " block deleted" : " blocks deleted"));
+        toast((kill.length ? kill.length + (kill.length === 1 ? " block deleted" : " blocks deleted") : "") + (skippedG ? `${kill.length ? " · " : ""}Google events can't be deleted here yet` : ""));
         e.preventDefault(); return;
       }
     };
@@ -819,25 +995,42 @@ function CalendarApp() {
     if (action === "edit") { setCtx(null); setEditId(id); return; }
     if (action === "duplicate") {
       const working = events.slice(); const newIds = [];
-      group.forEach(gid => { const g = events.find(x => x.id === gid); if (!g) return; const slot = freeSlot(working.concat(recurring), g.date, g.end, g.end - g.start); const ne = { ...g, id: C.uid("ev"), start: slot, end: slot + (g.end - g.start) }; working.push(ne); newIds.push(ne.id); });
+      group.forEach(gid => { const g = events.find(x => x.id === gid); if (!g) return; const slot = freeSlot(working.concat(recurring), g.date, g.end, g.end - g.start); const ne = { ...delink(g), id: C.uid("ev"), start: slot, end: slot + (g.end - g.start) }; working.push(ne); newIds.push(ne.id); });
       setEvents(working); setSelectedIds(newIds); setCtx(null); toast("Duplicated");
       return;
     }
     if (action === "tray") {
-      const items = group.map(gid => events.find(x => x.id === gid)).filter(Boolean).map(g => ({ id: C.uid("t"), title: g.title, duration: g.end - g.start, typeId: g.typeId, notes: g.notes }));
-      setTray(tr => [...tr, ...items]); setEvents(evs => evs.filter(x => !group.includes(x.id)));
-      setTrayHidden(false); setUnsortedCollapsed(false); glowTray(items.map(i => i.id));
+      /* Google-linked blocks can't be stashed — the real event lives on at
+         Google and would re-appear on the next refresh as a duplicate */
+      const gEvs = group.map(gid => events.find(x => x.id === gid)).filter(Boolean);
+      const stashable = gEvs.filter(g => !g.gcal), skippedG = gEvs.length - stashable.length;
+      const stashIds = stashable.map(g => g.id);
+      const items = stashable.map(g => ({ id: C.uid("t"), title: g.title, duration: g.end - g.start, typeId: g.typeId, notes: g.notes }));
+      if (items.length) {
+        setTray(tr => [...tr, ...items]); setEvents(evs => evs.filter(x => !stashIds.includes(x.id)));
+        setTrayHidden(false); setUnsortedCollapsed(false); glowTray(items.map(i => i.id));
+      }
       setSelectedIds([]); setCtx(null);
-      toast(items.length === 1 ? '"' + items[0].title + '" parked' : items.length + " parked in tray");
+      toast((items.length ? (items.length === 1 ? '"' + items[0].title + '" parked' : items.length + " parked in tray") : "") + (skippedG ? `${items.length ? " · " : ""}${skippedG} Google event${skippedG === 1 ? "" : "s"} stay${skippedG === 1 ? "s" : ""} (unstash-able)` : ""));
       return;
     }
-    if (action === "delete") { setEvents(evs => evs.filter(x => !group.includes(x.id))); setSelectedIds([]); setCtx(null); toast(group.length === 1 ? "Deleted" : group.length + " deleted"); return; }
+    if (action === "delete") {
+      const kill = group.filter(gid => { const g = events.find(x => x.id === gid); return g && !g.gcal; });
+      const skippedG = group.length - kill.length;
+      if (kill.length) setEvents(evs => evs.filter(x => !kill.includes(x.id)));
+      setSelectedIds([]); setCtx(null);
+      toast((kill.length ? (kill.length === 1 ? "Deleted" : kill.length + " deleted") : "") + (skippedG ? `${kill.length ? " · " : ""}Google events can't be deleted here yet` : ""));
+      return;
+    }
     if (action === "split") {
       const g = events.find(x => x.id === id);
       const mid = C.snap(g.start + (g.end - g.start) / 2);
       if (mid - g.start < C.MIN_DUR || g.end - mid < C.MIN_DUR) { toast("Too short to split"); setCtx(null); return; }
+      /* first half keeps the Google link (a sync SHRINKS the real event — the
+         honest mapping); the second half becomes a NEW local block. Sharing one
+         gid would make both halves fight over the same real event. */
       setEvents(evs => evs.flatMap(x => x.id === id
-        ? [{ ...x, end: mid }, { ...x, id: C.uid("ev"), start: mid }]
+        ? [{ ...x, end: mid }, { ...delink(x), id: C.uid("ev"), start: mid }]
         : [x]));
       setCtx(null); toast("Split in two");
       return;
@@ -850,8 +1043,8 @@ function CalendarApp() {
       setCtx(null); return;
     }
     if (action === "sweep") {
-      const n = events.filter(e => e.date === ev.date).length;
-      setEvents(evs => evs.filter(e => e.date !== ev.date));
+      const n = events.filter(e => e.date === ev.date && !e.gcal).length;   // Google events stay — they're not ours to sweep
+      setEvents(evs => evs.filter(e => e.date !== ev.date || e.gcal));
       setSelectedIds([]); setCtx(null);
       toast("Swept " + n + (n === 1 ? " block" : " blocks") + " off that day");
       return;
@@ -914,6 +1107,8 @@ function CalendarApp() {
         ? `${days[0].month} ${days[0].dom} – ${days[6].dom}`
         : `${days[0].month} ${days[0].dom} – ${days[6].month} ${days[6].dom}`);
 
+  const gcalDirty = events.filter(gDirty).length;   // unsynced Google edits (counted even while disconnected — Sync reconnects)
+
   return (
     <div className="cal-app" style={{ "--gutter": "64px" }}>
       <header className="cal-bar">
@@ -951,6 +1146,18 @@ function CalendarApp() {
         <div className="cal-bar-right">
           <button className="cal-icon-btn" onClick={undo} disabled={!histState.canUndo} title="Undo (⌘/Ctrl Z)">↶</button>
           <button className="cal-icon-btn" onClick={redo} disabled={!histState.canRedo} title="Redo (⌘/Ctrl ⇧ Z)">↷</button>
+          <button className="cal-icon-btn collapsible" onClick={saveToFile} title="Save calendar to a file"><span className="ib-ic">⤓</span><span className="ib-label">Save</span></button>
+          <button className="cal-icon-btn collapsible" onClick={() => fileInputRef.current && fileInputRef.current.click()} title="Open a saved calendar file"><span className="ib-ic">⤒</span><span className="ib-label">Open</span></button>
+          <input ref={fileInputRef} type="file" accept="application/json,.json" style={{ display: "none" }} onChange={openFromFile} />
+          <button className={`cal-icon-btn collapsible${gcalOn ? " on" : ""}`} onClick={connectGcal} disabled={gcalBusy}
+            onContextMenu={(e) => { if (gcalOn) { e.preventDefault(); disconnectGcal(); } }}
+            title={gcalOn ? "Refresh from Google Calendar · right-click to disconnect" : "Connect Google Calendar"}>
+            <span className="ib-ic">{gcalBusy ? "…" : "G"}</span><span className="ib-label">{gcalOn ? "Google ✓" : "Google"}</span>
+          </button>
+          {(gcalOn || gcalDirty > 0) && <button className={`cal-icon-btn collapsible${gcalDirty ? " on" : ""}`} onClick={syncGcal} disabled={gcalBusy || !gcalDirty}
+            title={gcalDirty ? `Push ${gcalDirty} change${gcalDirty === 1 ? "" : "s"} to Google Calendar` : "No local changes to sync"}>
+            <span className="ib-ic">⇧</span><span className="ib-label">{gcalDirty ? `Sync ${gcalDirty}` : "Synced"}</span>
+          </button>}
           <button className="cal-icon-btn collapsible" onClick={() => setTheme(t => t === "dark" ? "light" : "dark")} title={theme === "dark" ? "Switch to light" : "Switch to dark"}><span className="ib-ic">{theme === "dark" ? "☀" : "☽"}</span><span className="ib-label">{theme === "dark" ? "Light" : "Dark"}</span></button>
           <button className="cal-icon-btn collapsible" onClick={() => setRulesOpen(true)} title="Routines"><span className="ib-ic">↻</span><span className="ib-label">Routines</span></button>
           <button className="cal-icon-btn collapsible" onClick={() => setSettingsOpen(true)} title="Types"><span className="ib-ic">⚙</span><span className="ib-label">Types</span></button>
@@ -1031,7 +1238,7 @@ function CalendarApp() {
       {settingsOpen && <SettingsModal types={types}
         onClose={() => setSettingsOpen(false)}
         onSave={(rows) => { setTypes(rows); setSettingsOpen(false); toast("Types saved"); }}
-        onReset={() => { const s = C.resetSeed(); setEvents(s.events); setTypes(s.types); setTray(s.tray); setRules(s.rules || C.DEFAULT_RULES); setTraySections(s.traySections || []); setWeekOffset(0); setSettingsOpen(false); toast("Reset to sample week"); }} />}
+        onReset={() => { const s = C.resetSeed(); if (window.GCAL) window.GCAL.disconnect(); try { localStorage.removeItem("gcal-connected"); } catch (e) {} setGcalOn(false); setEvents(s.events); setTypes(s.types); setTray(s.tray); setRules(s.rules || C.DEFAULT_RULES); setTraySections(s.traySections || []); setWeekOffset(0); setSettingsOpen(false); toast("Reset to sample week"); }} />}
       {rulesOpen && <RulesModal rules={rules} types={types}
         onClose={() => setRulesOpen(false)}
         onSave={(rows) => { setRules(rows); setRulesOpen(false); toast("Routines saved"); }} />}

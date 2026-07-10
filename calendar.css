@@ -366,6 +366,11 @@ html, body, #root { height: 100%; }
 }
 .cal-ev.recurring .cal-ev-title::after { content: " 🔒"; font-size: 10px; opacity: .7; }
 
+/* linked to Google Calendar — blue left accent; turns amber when moved/edited
+   locally but not yet synced back */
+.cal-ev.gcal { box-shadow: inset 3px 0 0 0 #4285f4; }
+.cal-ev.gcal.gdirty { box-shadow: inset 3px 0 0 0 #f5a623; }
+
 /* drag ghost — the block lifted off the board, carried in-hand.
    Stays translucent so you can read placement against the blocks
    underneath, but keeps the tall lift shadow + glow so it still
