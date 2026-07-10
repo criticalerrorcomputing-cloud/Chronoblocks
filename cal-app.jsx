@@ -678,7 +678,7 @@ function CalendarApp() {
     getBoard(fromIso, toIso) {
       const inRange = e => (!fromIso || e.date >= fromIso) && (!toIso || e.date <= toIso);
       return {
-        events: eventsRef.current.filter(inRange).map(e => ({ id: e.id, date: e.date, start: e.start, end: e.end, title: e.title, typeId: e.typeId, gcal: !!e.gcal, locked: !!e.locked })),
+        events: eventsRef.current.filter(inRange).map(e => ({ id: e.id, date: e.date, start: e.start, end: e.end, title: e.title, typeId: e.typeId, gcal: !!e.gcal, locked: !!e.locked, unsynced: gDirty(e) })),
         routines: rulesRef.current, types: typesRef.current,
         proposals: proposalsRef.current.map(p => ({ id: p.id, kind: p.kind, title: p.title, iso: p.iso, start: p.start, end: p.end })),
         autoResolve: aiAutoRef.current
@@ -1601,7 +1601,11 @@ function CalendarApp() {
         ? `${days[0].month} ${days[0].dom} – ${days[6].dom}`
         : `${days[0].month} ${days[0].dom} – ${days[6].month} ${days[6].dom}`);
 
-  const gcalDirty = events.filter(gDirty).length;   // unsynced Google edits (counted even while disconnected — Sync reconnects)
+  /* unsynced Google edits — counts DIRTY BLOCKS (one PATCH each), not edits:
+     three tweaks to the same meeting = 1. Counted even while disconnected. */
+  const gcalDirtyList = events.filter(gDirty);
+  const gcalDirty = gcalDirtyList.length;
+  const gcalDirtyNames = gcalDirtyList.slice(0, 6).map(e => `"${e.title}" (${e.date.slice(5)} ${C.fmtTime(e.start)})`).join(", ") + (gcalDirty > 6 ? ` +${gcalDirty - 6} more` : "");
 
   return (
     <div className="cal-app" style={{ "--gutter": "64px" }}>
@@ -1649,7 +1653,7 @@ function CalendarApp() {
             <span className="ib-ic">{gcalBusy ? "…" : "G"}</span><span className="ib-label">{gcalOn ? "Google ✓" : "Google"}</span>
           </button>
           {(gcalOn || gcalDirty > 0) && <button className={`cal-icon-btn collapsible${gcalDirty ? " on" : ""}`} onClick={syncGcal} disabled={gcalBusy || !gcalDirty}
-            title={gcalDirty ? `Push ${gcalDirty} change${gcalDirty === 1 ? "" : "s"} to Google Calendar` : "No local changes to sync"}>
+            title={gcalDirty ? `Push ${gcalDirty} edited Google event${gcalDirty === 1 ? "" : "s"}: ${gcalDirtyNames} — several edits to one event still count as 1. Local blocks don't sync to Google (yet).` : "No unsynced Google edits"}>
             <span className="ib-ic">⇧</span><span className="ib-label">{gcalDirty ? `Sync ${gcalDirty}` : "Synced"}</span>
           </button>}
           <button className="cal-icon-btn collapsible" onClick={() => setTheme(t => t === "dark" ? "light" : "dark")} title={theme === "dark" ? "Switch to light" : "Switch to dark"}><span className="ib-ic">{theme === "dark" ? "☀" : "☽"}</span><span className="ib-label">{theme === "dark" ? "Light" : "Dark"}</span></button>
