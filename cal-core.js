@@ -87,7 +87,12 @@
     return events.filter(e => e.date === iso && e.id !== excludeId).sort((a, b) => a.start - b.start);
   }
   function isFree(events, iso, s, e, excludeId) {
-    if (s < 0 || e > DAY_MIN || e - s < MIN_DUR) return false;
+    /* answers "is this span free" — NOT "is this a legal block size". Rejecting
+       spans < MIN_DUR here made any sub-15-min block (e.g. a 10-min Google
+       event) unmovable forever and starved the resolver of options on an
+       otherwise-empty day. Minimum size is enforced where blocks are CREATED
+       or RESIZED, not where they're placed. */
+    if (s < 0 || e > DAY_MIN || e - s <= 0) return false;
     return !dayEvents(events, iso, excludeId).some(ev => overlaps(s, e, ev.start, ev.end));
   }
   function gaps(events, iso, excludeId) {
@@ -137,7 +142,14 @@
      needs at least a 5-minute gap). ---- */
   /* push a specific block to a boundary and cascade onto whatever it then
      hits (works even when the block is fully swallowed by the drop). */
+  /* Feasibility gates for a cascading push. The continuation scan uses FULL
+     overlap of the landing span (not just edge-straddling) so blocks fully
+     CONTAINED in the landing are counted as dominoes too, and a locked block
+     anywhere in the landing fails the gate — matching what the step engine
+     (scootchConflict) will actually hit, so we never offer an option that
+     stalls on a wall the gate didn't see. */
   function pushUpFrom(events, iso, excludeId, blockId, ceil) {
+    const evs = dayEvents(events, iso, excludeId);
     const moved = {}; let curId = blockId, curCeil = ceil;
     while (curId) {
       const ev = events.find(e => e.id === curId);
@@ -145,12 +157,15 @@
       const d = ev.end - ev.start, ns = curCeil - d;
       if (ns < 0) return { ok: false };
       moved[curId] = { id: curId, start: ns, end: curCeil };
-      const above = dayEvents(events, iso, excludeId).filter(e => e.id !== curId && !moved[e.id] && e.start < ns && e.end > ns).sort((a, b) => b.end - a.end)[0];
+      const inLanding = evs.filter(e => e.id !== curId && !moved[e.id] && overlaps(ns, curCeil, e.start, e.end));
+      if (inLanding.some(e => e.locked)) return { ok: false };
+      const above = inLanding.sort((a, b) => b.end - a.end)[0];
       if (above) { curId = above.id; curCeil = ns; } else curId = null;
     }
     return { ok: true, muts: Object.values(moved) };
   }
   function pushDownFrom(events, iso, excludeId, blockId, floor) {
+    const evs = dayEvents(events, iso, excludeId);
     const moved = {}; let curId = blockId, curFloor = floor;
     while (curId) {
       const ev = events.find(e => e.id === curId);
@@ -158,7 +173,9 @@
       const d = ev.end - ev.start, ne = curFloor + d;
       if (ne > DAY_MIN) return { ok: false };
       moved[curId] = { id: curId, start: curFloor, end: ne };
-      const below = dayEvents(events, iso, excludeId).filter(e => e.id !== curId && !moved[e.id] && e.end > ne && e.start < ne).sort((a, b) => a.start - b.start)[0];
+      const inLanding = evs.filter(e => e.id !== curId && !moved[e.id] && overlaps(curFloor, ne, e.start, e.end));
+      if (inLanding.some(e => e.locked)) return { ok: false };
+      const below = inLanding.sort((a, b) => a.start - b.start)[0];
       if (below) { curId = below.id; curFloor = ne; } else curId = null;
     }
     return { ok: true, muts: Object.values(moved) };
@@ -300,7 +317,7 @@
           desc: `Push ${parts.join(" & ")}; drop in between`,
           start, end, mut: shove.mut, toastMsg: "Shoved apart" });
       }
-      if (gapSize >= 5 && gapSize < dur)
+      if (gapSize >= MIN_DUR && gapSize < dur)   // never mint a sub-MIN_DUR sliver
         options.push({ kind: "squeeze", key: "squeeze", label: "Squeeze to fit",
           desc: `Or shrink to ${fmtDur(gapSize)} and leave everything put`, start: gapTop, end: gapBottom, mut: [] });
       if (jumpOpt) options.push(jumpOpt);
@@ -321,15 +338,17 @@
           desc: `Keep this at ${fmtTime(start)}; push both aside`, start, end, originStart: start, originEnd: end,
           pushes: [{ moverId: A.id, dir: "up", boundary: start }, { moverId: B.id, dir: "down", boundary: end }] });
       const us = B.start - dur;
-      if (us >= 0 && pushUpFrom(events, iso, excludeId, A.id, us).ok)
+      const upTasks = us >= 0 ? slidPushes(events, evs, iso, excludeId, us, B.start, "up", [B.id]) : null;
+      if (upTasks)
         options.push({ kind: "scootch", key: "up", label: `Scootch "${A.title}" up`,
           desc: `Slide this below "${B.title}"; push "${A.title}" up`, start: us, end: B.start, originStart: us, originEnd: B.start,
-          pushes: [{ moverId: A.id, dir: "up", boundary: us }] });
+          pushes: upTasks });
       const dn2 = A.end;
-      if (dn2 + dur <= DAY_MIN && pushDownFrom(events, iso, excludeId, B.id, dn2 + dur).ok)
+      const dnTasks = dn2 + dur <= DAY_MIN ? slidPushes(events, evs, iso, excludeId, dn2, dn2 + dur, "down", [A.id]) : null;
+      if (dnTasks)
         options.push({ kind: "scootch", key: "down", label: `Scootch "${B.title}" down`,
           desc: `Sit this below "${A.title}"; push "${B.title}" down`, start: dn2, end: dn2 + dur, originStart: dn2, originEnd: dn2 + dur,
-          pushes: [{ moverId: B.id, dir: "down", boundary: dn2 + dur }] });
+          pushes: dnTasks });
     } else if (sorted.length === 1) {
       /* The drop lands on a single block A. Always offer two options that
          keep the dropped block FLANKED between its neighbours:
@@ -345,25 +364,29 @@
           options.push({ kind: "scootch", key: "up", label: `Scootch "${A.title}" up`,
             desc: `Keep this at ${fmtTime(start)}; push "${A.title}" up`, start, end, originStart: start, originEnd: end,
             pushes: [{ moverId: A.id, dir: "up", boundary: start }] });
-        const dn2 = A.end;       // slide the drop just below A; push whatever actually sits in the slid spot down
-        const inWay = evs.filter(e => e.id !== A.id && overlaps(dn2, dn2 + dur, e.start, e.end)).sort((a, b) => a.start - b.start)[0];
-        if (dn2 + dur <= DAY_MIN && (!inWay || pushDownFrom(events, iso, excludeId, inWay.id, dn2 + dur).ok))
-          options.push({ kind: "scootch", key: "down", label: inWay ? `Scootch "${inWay.title}" down` : `Drop below "${A.title}"`,
-            desc: inWay ? `Sit this below "${A.title}"; push "${inWay.title}" down` : `Sit this just below "${A.title}"`,
+        const dn2 = A.end;       // slide the drop just below A; push EVERYTHING in the slid spot down
+        const dnTasks = dn2 + dur <= DAY_MIN ? slidPushes(events, evs, iso, excludeId, dn2, dn2 + dur, "down", [A.id]) : null;
+        if (dnTasks) {
+          const first = dnTasks.length ? evs.find(e => e.id === dnTasks[0].moverId) : null;
+          options.push({ kind: "scootch", key: "down", label: first ? `Scootch "${first.title}" down` : `Drop below "${A.title}"`,
+            desc: first ? `Sit this below "${A.title}"; push ${dnTasks.length > 1 ? dnTasks.length + " blocks" : `"${first.title}"`} down` : `Sit this just below "${A.title}"`,
             start: dn2, end: dn2 + dur, originStart: dn2, originEnd: dn2 + dur,
-            pushes: inWay ? [{ moverId: inWay.id, dir: "down", boundary: dn2 + dur }] : [] });
+            pushes: dnTasks });
+        }
       } else {
         if (pushDownFrom(events, iso, excludeId, A.id, end).ok)
           options.push({ kind: "scootch", key: "down", label: `Scootch "${A.title}" down`,
             desc: `Keep this at ${fmtTime(start)}; push "${A.title}" down`, start, end, originStart: start, originEnd: end,
             pushes: [{ moverId: A.id, dir: "down", boundary: end }] });
-        const us = A.start - dur;   // slide the drop just above A; push whatever actually sits in the slid spot up
-        const inWay = evs.filter(e => e.id !== A.id && overlaps(us, us + dur, e.start, e.end)).sort((a, b) => b.end - a.end)[0];
-        if (us >= 0 && (!inWay || pushUpFrom(events, iso, excludeId, inWay.id, us).ok))
-          options.push({ kind: "scootch", key: "up", label: inWay ? `Scootch "${inWay.title}" up` : `Drop above "${A.title}"`,
-            desc: inWay ? `Slide this above "${A.title}"; push "${inWay.title}" up` : `Sit this just above "${A.title}"`,
+        const us = A.start - dur;   // slide the drop just above A; push EVERYTHING in the slid spot up
+        const upTasks = us >= 0 ? slidPushes(events, evs, iso, excludeId, us, us + dur, "up", [A.id]) : null;
+        if (upTasks) {
+          const first = upTasks.length ? evs.find(e => e.id === upTasks[0].moverId) : null;
+          options.push({ kind: "scootch", key: "up", label: first ? `Scootch "${first.title}" up` : `Drop above "${A.title}"`,
+            desc: first ? `Slide this above "${A.title}"; push ${upTasks.length > 1 ? upTasks.length + " blocks" : `"${first.title}"`} up` : `Sit this just above "${A.title}"`,
             start: us, end: us + dur, originStart: us, originEnd: us + dur,
-            pushes: inWay ? [{ moverId: inWay.id, dir: "up", boundary: us }] : [] });
+            pushes: upTasks });
+        }
       }
     }
 
@@ -371,8 +394,9 @@
        dropped block takes the slot (the 3+ case added it above and returned) */
     if (sorted.length === 2 && lockedOv.length === 0) options.push(clearDrop());
 
-    /* SQUEEZE — shrink the block into the gap between neighbours (≥ 5 min) */
-    if (gapSize >= 5 && gapSize < dur) {
+    /* SQUEEZE — shrink the block into the gap between neighbours (≥ MIN_DUR,
+       so a squeeze can never mint an unmovable sub-grid sliver) */
+    if (gapSize >= MIN_DUR && gapSize < dur) {
       const between = nAbove && nBelow ? `between "${nAbove.title}" & "${nBelow.title}"`
         : nAbove ? `after "${nAbove.title}"` : nBelow ? `before "${nBelow.title}"` : "here";
       options.push({ kind: "squeeze", key: "squeeze", label: "Squeeze to fit",
@@ -413,6 +437,24 @@
 
   /* the next block a mover sitting at [ds,de] runs into, in the push
      direction — used by the step-wise cascade to find the next domino */
+  /* Every free block overlapping the slid span [s,e), as feasibility-gated
+     push tasks — or null if ANY of them is locked / won't fit. The old code
+     gated only the FIRST overlapper, so a scootch could commit a real overlap
+     with the second one; every overlapper must be a domino. */
+  function slidPushes(events, evs, iso, excludeId, s, e, dir, skipIds) {
+    const ov = evs.filter(x => !skipIds.includes(x.id) && overlaps(s, e, x.start, x.end))
+      .sort((a, b) => dir === "up" ? b.end - a.end : a.start - b.start);
+    const tasks = [];
+    for (const x of ov) {
+      if (x.locked) return null;
+      const ok = dir === "up" ? pushUpFrom(events, iso, excludeId, x.id, s).ok
+                              : pushDownFrom(events, iso, excludeId, x.id, e).ok;
+      if (!ok) return null;
+      tasks.push({ moverId: x.id, dir, boundary: dir === "up" ? s : e });
+    }
+    return tasks;
+  }
+
   function scootchConflict(events, iso, moverId, ds, de, dir) {
     const ov = dayEvents(events, iso, moverId).filter(e => overlaps(ds, de, e.start, e.end));
     if (!ov.length) return null;
@@ -560,11 +602,20 @@
     delete c.gcal; delete c.gid; delete c.gcalId; delete c.etag; delete c.gBase; delete c.locked; delete c.tz;
     return c;
   }
+  /* one shared dirty predicate — the grid's amber paint and the Sync badge
+     MUST agree, so this is the only copy (a duplicated one already drifted) */
+  function gDirty(e) {
+    return !!e.gcal && !!e.gBase && (e.date !== e.gBase.date || e.start !== e.gBase.start ||
+      e.end !== e.gBase.end || e.title !== e.gBase.title || (e.notes || "") !== (e.gBase.notes || ""));
+  }
   function exportState(state) {
     return JSON.stringify({
       app: "chronoblocks", version: 1, savedAt: new Date().toISOString(),
       state: {
-        events: (state.events || []).map(stripGcal), types: state.types, tray: state.tray,
+        /* Google events are EXCLUDED from files entirely — a stripped copy
+           would duplicate every meeting when the file is opened and the next
+           pull re-adds the originals. The live connection re-populates them. */
+        events: (state.events || []).filter(e => !e.gcal), types: state.types, tray: state.tray,
         rules: state.rules, traySections: state.traySections, weekOffset: state.weekOffset
       }
     }, null, 2);
@@ -593,6 +644,6 @@
     isoOf, mondayOf, weekDates, addWeeks, addMonths, dateFromIso, monthMatrix,
     overlaps, dayEvents, isFree, gaps, fitBands, noFitBands, resizeBound, resolveDrop, scootchConflict,
     ruleMatches, ruleCodeError, recurringFor,
-    DEFAULT_TYPES, DEFAULT_RULES, seedEvents, load, save, resetSeed, exportState, parseImport, uid
+    DEFAULT_TYPES, DEFAULT_RULES, seedEvents, load, save, resetSeed, exportState, parseImport, gDirty, uid
   };
 })();

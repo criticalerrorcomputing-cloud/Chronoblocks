@@ -10,7 +10,7 @@ function EventBlock({ ev, type, top, height, pvCls, onMoveStart, onResizeStart, 
   const C = window.CHRONO;
   const compact = height < 34;
   const tiny = height < 50;
-  const gdirty = !!ev.gcal && !!ev.gBase && (ev.start !== ev.gBase.start || ev.end !== ev.gBase.end || ev.date !== ev.gBase.date || ev.title !== ev.gBase.title);
+  const gdirty = C.gDirty(ev);   // the ONE shared predicate — must agree with the Sync badge
   const [draft, setDraft] = useGState(ev.title);
   const doneRef = useGRef(false);
   useGEffect(() => { setDraft(ev.title); doneRef.current = false; }, [ev.title, editingTitle]);
@@ -72,7 +72,8 @@ function WeekGrid({
   dragIds, ghosts, fitBands, nowPos, preview, resolving,
   selectedIds, editingTitleId, setEditingTitleId,
   onMoveStart, onResizeStart, onSelectEvent, onOpenEvent, onContextEvent, onTitleCommit,
-  onColPointerDown
+  onColPointerDown,
+  proposals, onProposalClick, onProposalReject
 }) {
   const C = window.CHRONO;
   const totalH = C.DAY_MIN * pxPerMin;
@@ -161,6 +162,20 @@ function WeekGrid({
                   />
                 );
               })}
+
+              {/* AI proposals — pending placements awaiting the client's approval.
+                  Click to open the resolver; right-click to dismiss. */}
+              {(proposals || []).filter(p => p.iso === d.iso).map(p => (
+                <div key={"ai" + p.id} className="cal-ev ai-ghost"
+                  style={{ top: p.start * pxPerMin, height: blockHeight(p.start, p.end, pxPerMin), "--ev": (typeMap[p.typeId] || {}).color || "#888" }}
+                  title="AI proposal — click to review, right-click to dismiss"
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={(e) => { e.stopPropagation(); onProposalClick && onProposalClick(p.id); }}
+                  onContextMenu={(e) => { e.preventDefault(); e.stopPropagation(); onProposalReject && onProposalReject(p.id); }}>
+                  <div className="cal-ev-title">⟡ {p.title}</div>
+                  <div className="cal-ev-time">{C.fmtTime(p.start)} – {C.fmtTime(p.end)}</div>
+                </div>
+              ))}
 
               {/* phantom block(s) for a tray-drop preview (no real event yet) */}
               {pv && pv.phantoms.map(p => (

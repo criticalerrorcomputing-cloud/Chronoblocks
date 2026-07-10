@@ -117,32 +117,57 @@ function CalendarApp() {
   useEffect(() => { trayRef.current = tray; }, [tray]);
 
   /* ---------- undo / redo ----------
-     Snapshots `events` AND `tray` together, so operations that move
-     blocks between the board and the tray (stash / park / dedupe /
-     cascade) undo as a single unit — no orphaned tray copies. The
-     `applying` guard stops replays from re-recording. */
+     Snapshots ALL persisted board slices — events, tray, types, rules,
+     traySections — so stash/cascade, Open-a-file, Reset, and type/routine
+     edits each undo as a single unit. (weekOffset is deliberately excluded:
+     navigation isn't a board change.) The `applying` guard stops replays and
+     bookkeeping writes (sync etags, Google pulls) from re-recording. A short
+     tail is persisted so undo survives a reload. */
   const histRef = useRef({ past: [], future: [], applying: false });
-  const prevSnapRef = useRef({ events: init.events, tray: init.tray });
+  const snapOf = () => ({ events: eventsRef.current, tray: trayRef.current, types: typesRef.current, rules: rulesRef.current, traySections: traySectionsRef.current });
+  const prevSnapRef = useRef({ events: init.events, tray: init.tray, types: init.types, rules: init.rules || C.DEFAULT_RULES, traySections: init.traySections || [] });
   const [histState, setHistState] = useState({ canUndo: false, canRedo: false });
-  const syncHist = () => { const h = histRef.current; setHistState({ canUndo: h.past.length > 0, canRedo: h.future.length > 0 }); };
+  const typesRef = useRef(types); useEffect(() => { typesRef.current = types; }, [types]);
+  const rulesRef = useRef(rules); useEffect(() => { rulesRef.current = rules; }, [rules]);
+  const traySectionsRef = useRef(traySections); useEffect(() => { traySectionsRef.current = traySections; }, [traySections]);
+  const syncHist = () => {
+    const h = histRef.current;
+    setHistState({ canUndo: h.past.length > 0, canRedo: h.future.length > 0 });
+    try { localStorage.setItem("cb-undo-v1", JSON.stringify(h.past.slice(-3))); } catch (e) {}   // undo survives a reload (short tail)
+  };
+  useEffect(() => {   // restore the persisted tail once on mount
+    try {
+      const t = JSON.parse(localStorage.getItem("cb-undo-v1") || "[]");
+      if (Array.isArray(t) && t.length && t.every(s => s && Array.isArray(s.events))) {
+        histRef.current.past = t;
+        setHistState(hs => ({ ...hs, canUndo: true }));
+      }
+    } catch (e) {}
+  }, []);
   useEffect(() => {
     const h = histRef.current;
-    if (h.applying) { h.applying = false; prevSnapRef.current = { events, tray }; return; }
+    const cur = { events, tray, types, rules, traySections };
+    if (h.applying) { h.applying = false; prevSnapRef.current = cur; return; }
     const prev = prevSnapRef.current;
-    if (events !== prev.events || tray !== prev.tray) {
+    if (events !== prev.events || tray !== prev.tray || types !== prev.types || rules !== prev.rules || traySections !== prev.traySections) {
       h.past.push(prev);
       if (h.past.length > 80) h.past.shift();
       h.future = [];
-      prevSnapRef.current = { events, tray };
+      prevSnapRef.current = cur;
       syncHist();
     }
-  }, [events, tray]);
-  function applySnap(s) { setEvents(s.events); setTray(s.tray); }
+  }, [events, tray, types, rules, traySections]);
+  function applySnap(s) {
+    setEvents(s.events); setTray(s.tray);
+    if (s.types) setTypes(s.types);
+    if (s.rules) setRules(s.rules);
+    if (s.traySections) setTraySections(s.traySections);
+  }
   function undo() {
     const h = histRef.current;
     if (!h.past.length) return;
     h.applying = true;
-    h.future.push({ events: eventsRef.current, tray: trayRef.current });
+    h.future.push(snapOf());
     const prev = h.past.pop();
     prevSnapRef.current = prev;
     applySnap(prev); setSelectedIds([]); setCollision(null); setCascade(null); setActiveTier(0); setPreview(null);
@@ -152,7 +177,7 @@ function CalendarApp() {
     const h = histRef.current;
     if (!h.future.length) return;
     h.applying = true;
-    h.past.push({ events: eventsRef.current, tray: trayRef.current });
+    h.past.push(snapOf());
     const next = h.future.pop();
     prevSnapRef.current = next;
     applySnap(next); setSelectedIds([]);
@@ -208,8 +233,9 @@ function CalendarApp() {
      drag); an edit marks it dirty (amber) until the user clicks Sync. */
   const GCAL_ID = "511353725934-ffpj551sb0bq4cb4i3mbngijck5m4cdd.apps.googleusercontent.com";
   /* a Google-linked block is "dirty" (needs pushing) when it's moved/edited away
-     from gBase — the snapshot of its last-synced Google state */
-  const gDirty = (e) => !!e.gcal && !!e.gBase && (e.date !== e.gBase.date || e.start !== e.gBase.start || e.end !== e.gBase.end || e.title !== e.gBase.title || (e.notes || "") !== (e.gBase.notes || ""));
+     from gBase — ONE shared predicate (C.gDirty) so the grid's amber paint and
+     the Sync badge can never disagree */
+  const gDirty = C.gDirty;
   /* strip Google linkage from a block that's becoming a NEW local block (clones,
      splits) — a copy carrying the original's gid would make Sync PATCH the REAL
      Google event with the copy's data */
@@ -234,6 +260,9 @@ function CalendarApp() {
        - gcal events NOT in this pull (other weeks, or moved out of range) →
          carry them forward untouched; dropping them would silently destroy
          unsynced edits made on other weeks */
+    /* a pull is BOOKKEEPING, not a user action — it must not become an undo
+       step (Ctrl+Z would revive stale etags) or wipe pending redos */
+    histRef.current.applying = true;
     setEvents(prev => {
       const local = {}; prev.forEach(e => { if (e.gcal) local[e.gid] = e; });
       const nonGcal = prev.filter(e => !e.gcal);
@@ -390,10 +419,201 @@ function CalendarApp() {
   const dayIndexOf = (iso) => days.findIndex(d => d.iso === iso);
 
   /* ============================================================
+     AI INTERFACE (window.ChronoAI)
+     The permission model: an AI may CREATE blocks, PLACE them, CREATE/EDIT
+     routines, and EDIT any field — but it may NEVER resolve a conflict
+     itself unless the user has flipped the "auto-resolve" toggle in
+     Settings (default OFF). Anything that would land on another block
+     becomes a PENDING PROPOSAL: a ghost on the grid + a chip in the
+     proposals panel; clicking it opens the standard human resolver with
+     the same engine-validated options a drag would get. Consent is the
+     product — the AI can suggest, only the client can collide.
+     ============================================================ */
+  const [aiAuto, setAiAuto] = useState(() => { try { return localStorage.getItem("cb-ai-auto") === "1"; } catch (e) { return false; } });
+  useEffect(() => { try { localStorage.setItem("cb-ai-auto", aiAuto ? "1" : "0"); } catch (e) {} }, [aiAuto]);
+  const aiAutoRef = useRef(aiAuto); useEffect(() => { aiAutoRef.current = aiAuto; }, [aiAuto]);
+  const [proposals, setProposals] = useState(() => { try { const p = JSON.parse(localStorage.getItem("cb-proposals-v1") || "[]"); return Array.isArray(p) ? p : []; } catch (e) { return []; } });
+  useEffect(() => { try { localStorage.setItem("cb-proposals-v1", JSON.stringify(proposals)); } catch (e) {} }, [proposals]);
+  const proposalsRef = useRef(proposals); useEffect(() => { proposalsRef.current = proposals; }, [proposals]);
+
+  const sanTime = (v, lo, hi) => C.clamp(C.snap(Number(v) || 0), lo, hi);
+  const sanBlock = (b) => {
+    if (!b || typeof b !== "object") return null;
+    const date = String(b.date || "");
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return null;
+    const start = sanTime(b.start, 0, C.DAY_MIN - C.MIN_DUR);
+    const end = Math.max(start + C.MIN_DUR, sanTime(b.end != null ? b.end : start + (Number(b.dur) || 60), start + C.MIN_DUR, C.DAY_MIN));
+    const typeId = typesRef.current.some(t => t.id === b.typeId) ? b.typeId : typesRef.current[0].id;
+    return { date, start, end, typeId, title: String(b.title || "Untitled").slice(0, 120), notes: String(b.notes || "").slice(0, 2000) };
+  };
+  const optSummary = (o) => ({ key: o.key, kind: o.kind, label: o.label, desc: o.desc || "", start: o.start, end: o.end });
+  /* one-shot option kinds an AI is allowed to auto-apply when the toggle is ON
+     (scootch needs step-wise human confirmation, so it's never auto-picked) */
+  const AI_AUTO_ORDER = ["jump", "squeeze", "park", "shove", "stash"];
+
+  function addProposal(p) {
+    setProposals(ps => [...ps.filter(x => x.id !== p.id), p]);
+    toast(`AI proposed "${p.title}" — click the ghost to review`);
+  }
+  function rejectProposal(id) { setProposals(ps => ps.filter(x => x.id !== id)); toast("Proposal dismissed"); }
+  function approveProposal(id) {
+    const p = proposalsRef.current.find(x => x.id === id); if (!p) return;
+    setProposals(ps => ps.filter(x => x.id !== id));
+    if (p.kind === "routine") {
+      setRules(rs => p.replaceId ? rs.map(x => x.id === p.replaceId ? p.rule : x) : [...rs, p.rule]);
+      toast(`Routine "${p.rule.title}" ${p.replaceId ? "updated" : "added"}`);
+      return;
+    }
+    const api = apiRef.current;
+    if (p.kind === "move") api.openResolverFor({ mode: "move", id: p.blockId, title: p.title, color: (typeMap[p.typeId] || {}).color }, p.iso, p.start, p.end);
+    else api.openResolverFor({ mode: "tray", trayItem: { id: p.id, title: p.title, typeId: p.typeId, notes: p.notes || "" } }, p.iso, p.start, p.end);
+  }
+
+  /* try to auto-resolve a conflicting placement (toggle ON): apply the best
+     ONE-SHOT option; scootch-only conflicts still go to the human. */
+  function aiAutoPlace(spec, iso, start, end) {
+    const excl = spec.mode === "move" ? spec.id : null;
+    const res = C.resolveDrop(allRef.current, iso, start, end - start, excl);
+    if (res.ok) { apiRef.current.openResolverFor(spec, iso, start, end); return { ok: true, placed: { iso, start: res.start, end: res.end } }; }
+    for (const kind of AI_AUTO_ORDER) {
+      const opt = (res.options || []).find(o => o.kind === kind);
+      if (!opt) continue;
+      const d = spec.mode === "move"
+        ? { mode: "move", id: spec.id, dur: end - start, title: spec.title, color: spec.color }
+        : { mode: "tray", trayItem: spec.trayItem, dur: end - start, title: spec.trayItem.title };
+      apiRef.current.applyResolution(opt, d, iso);
+      toast(`AI auto-resolved with ${opt.kind} (${opt.desc || opt.label})`);
+      return { ok: true, autoResolved: opt.kind, placed: { iso, start: opt.start, end: opt.end } };
+    }
+    return null;   // only step-wise options exist — even auto mode defers to the human
+  }
+
+  /* routine conflict scan — next 28 days' generated instances vs real events */
+  function routineConflicts(rule) {
+    const out = [];
+    for (let w = 0; w < 4; w++) {
+      const ds = C.weekDates(C.addWeeks(C.mondayOf(new Date()), w));
+      const inst = C.recurringFor([rule], ds);
+      for (const r of inst)
+        for (const e of eventsRef.current)
+          if (e.date === r.date && C.overlaps(r.start, r.end, e.start, e.end))
+            out.push({ date: e.date, block: e.title, at: C.fmtTime(e.start) });
+    }
+    return out;
+  }
+
+  /* fresh-closure implementations, re-bound every render so the stable
+     window.ChronoAI façade below always sees current state */
+  const apiRef = useRef({});
+  apiRef.current = {
+    openResolverFor: (...a) => openResolverFor(...a),
+    applyResolution: (...a) => applyResolution(...a),
+    createBlock(input) {
+      const b = sanBlock(input); if (!b) return { ok: false, error: "invalid block — need {title, date:'YYYY-MM-DD', start, end|dur (minutes)}" };
+      if (C.isFree(allRef.current, b.date, b.start, b.end, null)) {
+        const id = C.uid("ev");
+        setEvents(evs => [...evs, { id, ...b }]);
+        toast(`AI added "${b.title}" · ${C.fmtTime(b.start)}`);
+        return { ok: true, id, placed: { date: b.date, start: b.start, end: b.end } };
+      }
+      const res = C.resolveDrop(allRef.current, b.date, b.start, b.end - b.start, null);
+      if (aiAutoRef.current) {
+        const auto = aiAutoPlace({ mode: "tray", trayItem: { id: C.uid("p"), title: b.title, typeId: b.typeId, notes: b.notes } }, b.date, b.start, b.end);
+        if (auto) return auto;
+      }
+      const pid = C.uid("p");
+      addProposal({ id: pid, kind: "place", title: b.title, typeId: b.typeId, notes: b.notes, iso: b.date, start: b.start, end: b.end });
+      return { ok: false, pending: true, proposalId: pid, reason: "conflicts — needs the client's approval", options: (res.options || []).map(optSummary) };
+    },
+    editBlock(id, patch) {
+      const cur = eventsRef.current.find(x => x.id === id);
+      if (!cur) return { ok: false, error: "no block with id " + id };
+      const next = sanBlock({ ...cur, ...patch }); if (!next) return { ok: false, error: "invalid patch" };
+      const timeChanged = next.date !== cur.date || next.start !== cur.start || next.end !== cur.end;
+      if (!timeChanged || C.isFree(allRef.current, next.date, next.start, next.end, id)) {
+        setEvents(evs => evs.map(x => x.id === id ? { ...x, ...next } : x));
+        toast(`AI updated "${next.title}"`);
+        return { ok: true };
+      }
+      // the new slot collides — apply the harmless fields, gate the move
+      setEvents(evs => evs.map(x => x.id === id ? { ...x, title: next.title, typeId: next.typeId, notes: next.notes } : x));
+      if (aiAutoRef.current) {
+        const auto = aiAutoPlace({ mode: "move", id, title: next.title, color: (typeMap[next.typeId] || {}).color }, next.date, next.start, next.end);
+        if (auto) return auto;
+      }
+      const res = C.resolveDrop(allRef.current, next.date, next.start, next.end - next.start, id);
+      const pid = C.uid("p");
+      addProposal({ id: pid, kind: "move", blockId: id, title: next.title, typeId: next.typeId, iso: next.date, start: next.start, end: next.end });
+      return { ok: false, pending: true, proposalId: pid, reason: "that slot conflicts — needs the client's approval", options: (res.options || []).map(optSummary) };
+    },
+    moveBlock(id, date, start) {
+      const cur = eventsRef.current.find(x => x.id === id);
+      if (!cur) return { ok: false, error: "no block with id " + id };
+      return apiRef.current.editBlock(id, { date, start, end: (Number(start) || 0) + (cur.end - cur.start) });
+    },
+    createRoutine(rule) {
+      if (!rule || !rule.title || !Array.isArray(rule.segments) || !rule.segments.length)
+        return { ok: false, error: "invalid routine — need {title, segments:[{start,end}], freq?}" };
+      const r = { id: C.uid("rule"), typeId: typesRef.current.some(t => t.id === rule.typeId) ? rule.typeId : typesRef.current[0].id,
+        ...rule, title: String(rule.title).slice(0, 120),
+        segments: rule.segments.map(s => ({ start: sanTime(s.start, 0, C.DAY_MIN - C.MIN_DUR), end: sanTime(s.end, C.MIN_DUR, C.DAY_MIN) })) };
+      const conflicts = routineConflicts(r);
+      if (conflicts.length && !aiAutoRef.current) {
+        const pid = C.uid("p");
+        setProposals(ps => [...ps, { id: pid, kind: "routine", title: r.title, rule: r }]);
+        toast(`AI proposed routine "${r.title}" — ${conflicts.length} conflict${conflicts.length === 1 ? "" : "s"}, approve in the panel`);
+        return { ok: false, pending: true, proposalId: pid, conflicts };
+      }
+      setRules(rs => [...rs, r]);
+      toast(`AI added routine "${r.title}"${conflicts.length ? ` (${conflicts.length} overlaps left visible)` : ""}`);
+      return { ok: true, id: r.id, conflicts };
+    },
+    editRoutine(id, patch) {
+      const cur = rulesRef.current.find(r => r.id === id);
+      if (!cur) return { ok: false, error: "no routine with id " + id };
+      const r = { ...cur, ...patch, id };
+      const conflicts = routineConflicts(r);
+      if (conflicts.length && !aiAutoRef.current) {
+        const pid = C.uid("p");
+        setProposals(ps => [...ps, { id: pid, kind: "routine", title: r.title, rule: r, replaceId: id }]);
+        return { ok: false, pending: true, proposalId: pid, conflicts };
+      }
+      setRules(rs => rs.map(x => x.id === id ? r : x));
+      toast(`AI updated routine "${r.title}"`);
+      return { ok: true, conflicts };
+    },
+    getBoard(fromIso, toIso) {
+      const inRange = e => (!fromIso || e.date >= fromIso) && (!toIso || e.date <= toIso);
+      return {
+        events: eventsRef.current.filter(inRange).map(e => ({ id: e.id, date: e.date, start: e.start, end: e.end, title: e.title, typeId: e.typeId, gcal: !!e.gcal, locked: !!e.locked })),
+        routines: rulesRef.current, types: typesRef.current,
+        proposals: proposalsRef.current.map(p => ({ id: p.id, kind: p.kind, title: p.title, iso: p.iso, start: p.start, end: p.end })),
+        autoResolve: aiAutoRef.current
+      };
+    },
+    listProposals() { return proposalsRef.current.slice(); },
+    rejectProposal(id) { rejectProposal(id); return { ok: true }; },
+  };
+  useEffect(() => {   // stable façade — delegates to the freshest closures
+    window.ChronoAI = {
+      createBlock: (b) => apiRef.current.createBlock(b),
+      editBlock: (id, p) => apiRef.current.editBlock(id, p),
+      moveBlock: (id, d, s) => apiRef.current.moveBlock(id, d, s),
+      createRoutine: (r) => apiRef.current.createRoutine(r),
+      editRoutine: (id, p) => apiRef.current.editRoutine(id, p),
+      getBoard: (f, t) => apiRef.current.getBoard(f, t),
+      listProposals: () => apiRef.current.listProposals(),
+      rejectProposal: (id) => apiRef.current.rejectProposal(id),
+    };
+    return () => { delete window.ChronoAI; };
+  }, []);
+
+  /* ============================================================
      DRAG ENGINE
      ============================================================ */
   function beginMove(e, ev) {
     if (ev.recurring) return;             // locked blocks don't move
+    if (e.button !== 0) return;           // right/middle click must never start a drag
     e.preventDefault();
     setEditingTitleId(null); setCtx(null);
     const di = dayIndexOf(ev.date);
@@ -417,6 +637,7 @@ function CalendarApp() {
 
   function beginResize(e, ev, edge) {
     if (ev.recurring) return;
+    if (e.button !== 0) return;
     e.preventDefault();
     setSelectedIds([ev.id]); setEditingTitleId(null); setCtx(null);
     dragRef.current = { mode: "resize", edge, id: ev.id, date: ev.date, fixedStart: ev.start, fixedEnd: ev.end, color: typeMap[ev.typeId]?.color, title: ev.title, pointerId: e.pointerId };
@@ -425,6 +646,7 @@ function CalendarApp() {
   }
 
   function beginTrayDrag(e, t) {
+    if (e.button !== 0) return;
     e.preventDefault();
     dragRef.current = { mode: "tray", trayItem: t, dur: t.duration, color: typeMap[t.typeId]?.color, title: t.title, moved: false, overTray: false, pointerId: e.pointerId };
     setDrag({ ids: [] });
@@ -641,6 +863,32 @@ function CalendarApp() {
   function openCollision(res, d, iso) {
     setCollision({ res, iso, dur: d.dur, label: d.title, color: d.color, at: resolveAtRef.current, _d: d, apply: (opt) => applyResolution(opt, d, iso) });
   }
+
+  /* Open the conflict resolver WITHOUT a live pointer drag — the shared entry
+     for EditModal saves and AI proposals. `spec` is either
+       { mode:"move", id, title, color }          — re-place an existing block
+       { mode:"tray", trayItem }                  — place a not-yet-real block
+     Free slot → places immediately and returns true. Conflict → anchors the
+     standard resolver beside the target column and returns false; the human
+     picks from the same engine-validated options a drag would get. */
+  function openResolverFor(spec, iso, start, end) {
+    const dur = end - start;
+    const excl = spec.mode === "move" ? spec.id : null;
+    const res = C.resolveDrop(allRef.current, iso, start, dur, excl);
+    const d = spec.mode === "move"
+      ? { mode: "move", id: spec.id, dur, title: spec.title, color: spec.color, live: { di: dayIndexOf(iso), start, end } }
+      : { mode: "tray", trayItem: spec.trayItem, dur, title: spec.trayItem.title, color: typeMap[spec.trayItem.typeId]?.color, live: { di: dayIndexOf(iso), start, end } };
+    if (res.ok) { commitPlace(d, iso, res.start, res.end); return true; }
+    const di = dayIndexOf(iso);
+    const colEl = di >= 0 ? colRefs.current[di] : null;
+    const cr = colEl && colEl.getBoundingClientRect();
+    resolveAtRef.current = cr
+      ? { x: cr.left + 40, y: Math.max(90, Math.min(cr.top + start * C.PX_PER_MIN, window.innerHeight - 280)), col: { left: cr.left, right: cr.right, top: cr.top, bottom: cr.bottom } }
+      : { x: window.innerWidth / 2 - 140, y: 150, col: null };
+    addSwapOption(res, d, iso);
+    openCollision(res, d, iso);
+    return false;
+  }
   function applyResolution(opt, d, iso) {
     setPreview(null);
     /* scootch opens the step-by-step cascade (tier two) — keep tier one on
@@ -693,50 +941,94 @@ function CalendarApp() {
      block we pause for a confirmation (push it along too / shrink to
      stop here / cancel). Nothing commits until the chain resolves.
      ============================================================ */
-  function commitCascade(working, trayId, depth) {
-    setEvents(working.filter(e => !e.recurring));
+  /* Commit as a DELTA of only the blocks the cascade actually touched — never
+     a whole-board replace from the snapshot, so anything the user (or a Google
+     pull) changed elsewhere while a step was paused survives the commit. */
+  function commitCascade(working, trayId, depth, touched) {
+    const tset = touched instanceof Set ? touched : new Set(touched || []);
+    setEvents(evs => {
+      const byId = {};
+      working.forEach(x => { if (!x.recurring && tset.has(x.id)) byId[x.id] = x; });
+      const next = evs.map(x => byId[x.id] || x);
+      Object.keys(byId).forEach(id => { if (!evs.some(e => e.id === id)) next.push(byId[id]); });
+      return next;
+    });
     if (trayId) { setTray(tr => tr.filter(x => x.id !== trayId)); setSelectedTrayId(null); }
     setCascade(null); setCollision(null); setActiveTier(0); setPreview(null);
     toast(depth > 1 ? `Scootched ${depth} blocks into place` : "Scootched into place");
   }
-  function advanceCascade(working, queue, iso, trayId, depth) {
+  function advanceCascade(working, queue, iso, trayId, depth, touched) {
     let w = working, q = queue.slice(), moved = depth;
-    while (q.length) {
-      const task = q[0];
-      const mover = w.find(x => x.id === task.moverId);
-      if (!mover) { q.shift(); continue; }
-      const dur = mover.end - mover.start;
-      const ds = task.dir === "up" ? task.boundary - dur : task.boundary;
-      const de = ds + dur;
-      const offDay = ds < 0 || de > C.DAY_MIN;
-      const P = offDay ? null : C.scootchConflict(w, iso, task.moverId, ds, de, task.dir);
-      if (!offDay && !P) {                       // clear landing — apply and move on
-        w = w.map(x => x.id === task.moverId ? { ...x, start: ds, end: de } : x);
-        q.shift(); moved++;
-        continue;
+    const tset = new Set(touched || []);
+    let synth = 0;
+    for (;;) {
+      while (q.length) {
+        const task = q[0];
+        const mover = w.find(x => x.id === task.moverId);
+        if (!mover) { q.shift(); continue; }
+        const dur = mover.end - mover.start;
+        const ds = task.dir === "up" ? task.boundary - dur : task.boundary;
+        const de = ds + dur;
+        const offDay = ds < 0 || de > C.DAY_MIN;
+        /* even off-day, find the real blocker on the CLAMPED span so the pause
+           shows what the shrink would abut (never applies a blind shrink) */
+        const P = C.scootchConflict(w, iso, task.moverId,
+          C.clamp(ds, 0, C.DAY_MIN), C.clamp(de, 0, C.DAY_MIN), task.dir);
+        if (!offDay && !P) {                       // clear landing — apply and move on
+          w = w.map(x => x.id === task.moverId ? { ...x, start: ds, end: de } : x);
+          tset.add(task.moverId);
+          q.shift(); moved++;
+          continue;
+        }
+        setCascade({ working: w, queue: q, iso, trayId, depth: moved, task, ds, de, P, offDay, moverId: task.moverId, touched: [...tset] });
+        setPreview(null);
+        return;
       }
-      setCascade({ working: w, queue: q, iso, trayId, depth: moved, task, ds, de, P, offDay, moverId: task.moverId });
-      setPreview(null);
-      return;
+      /* DRAIN-TIME BACKSTOP — the option gates are optimistic; before anything
+         commits, verify the day is actually clean. Any overlap involving a
+         block this cascade moved becomes another domino (which pauses for
+         approval if it hits something) instead of a silently-committed overlap. */
+      const day = w.filter(e => e.date === iso);
+      let pushee = null, other = null;
+      outer: for (let i = 0; i < day.length; i++) for (let j = i + 1; j < day.length; j++) {
+        const a = day[i], b = day[j];
+        if (!C.overlaps(a.start, a.end, b.start, b.end)) continue;
+        if (!tset.has(a.id) && !tset.has(b.id)) continue;   // pre-existing overlap — not this cascade's doing
+        const aFree = !a.locked && !a.recurring, bFree = !b.locked && !b.recurring;
+        if (aFree && (!tset.has(a.id) || !bFree)) { pushee = a; other = b; }
+        else if (bFree) { pushee = b; other = a; }
+        if (pushee) break outer;
+      }
+      if (!pushee || ++synth > 40) break;
+      const dir = (pushee.start + pushee.end) / 2 >= (other.start + other.end) / 2 ? "down" : "up";
+      q.push({ moverId: pushee.id, dir, boundary: dir === "down" ? other.end : other.start });
     }
-    commitCascade(w, trayId, moved);
+    commitCascade(w, trayId, moved, tset);
   }
   function beginCascade(opt, d, iso) {
-    let working = allRef.current.slice(), trayId = null;
-    if (d.mode === "move") working = working.map(x => x.id === d.id ? { ...x, date: iso, start: opt.originStart, end: opt.originEnd } : x);
-    else { working = [...working, { id: C.uid("ev"), date: iso, start: opt.originStart, end: opt.originEnd, title: d.trayItem.title, typeId: d.trayItem.typeId, notes: d.trayItem.notes || "" }]; trayId = d.trayItem.id; }
-    advanceCascade(working, opt.pushes, iso, trayId, 0);
+    let working = allRef.current.slice(), trayId = null, dropId;
+    if (d.mode === "move") { working = working.map(x => x.id === d.id ? { ...x, date: iso, start: opt.originStart, end: opt.originEnd } : x); dropId = d.id; }
+    else { dropId = C.uid("ev"); working = [...working, { id: dropId, date: iso, start: opt.originStart, end: opt.originEnd, title: d.trayItem.title, typeId: d.trayItem.typeId, notes: d.trayItem.notes || "" }]; trayId = d.trayItem.id; }
+    advanceCascade(working, opt.pushes, iso, trayId, 0, [dropId]);
   }
   function cascadePushNext() {
     const c = cascade; if (!c || !c.P) return;
     const w = c.working.map(x => x.id === c.task.moverId ? { ...x, start: c.ds, end: c.de } : x);
     const nextBoundary = c.task.dir === "up" ? c.ds : c.de;
-    advanceCascade(w, [{ moverId: c.P.id, dir: c.task.dir, boundary: nextBoundary }, ...c.queue.slice(1)], c.iso, c.trayId, c.depth + 1);
+    advanceCascade(w, [{ moverId: c.P.id, dir: c.task.dir, boundary: nextBoundary }, ...c.queue.slice(1)], c.iso, c.trayId, c.depth + 1, [...(c.touched || []), c.task.moverId]);
   }
   function cascadeShrink(ns, ne) {
     const c = cascade; if (!c) return;
+    /* a shrink must land clean too — if the shrunk span still hits something
+       (off-day multi-overlap), re-pause on the real blocker instead of applying */
+    if (!C.isFree(c.working, c.iso, ns, ne, c.task.moverId)) {
+      const P2 = C.scootchConflict(c.working, c.iso, c.task.moverId, ns, ne, c.task.dir);
+      setCascade({ ...c, ds: ns, de: ne, P: P2, offDay: false });
+      toast(P2 ? `Still overlaps "${P2.title}" — push it or cancel` : "Still doesn't fit");
+      return;
+    }
     const w = c.working.map(x => x.id === c.task.moverId ? { ...x, start: ns, end: ne } : x);
-    advanceCascade(w, c.queue.slice(1), c.iso, c.trayId, c.depth + 1);
+    advanceCascade(w, c.queue.slice(1), c.iso, c.trayId, c.depth + 1, [...(c.touched || []), c.task.moverId]);
   }
 
   /* ============================================================
@@ -801,6 +1093,11 @@ function CalendarApp() {
          dropped block landing in the target's slot */
       if (d.mode !== "move" || !ev)
         return { result: base.concat([mkDrop(Y.start, Y.end)]), collisions: none };
+      /* cross-day swap: the drop lands in Y's slot HERE; Y leaves this day
+         (commit sends it to the drop's origin day) — so the preview shows the
+         drop arriving and Y fading out, exactly what the commit will do */
+      if (ev.date !== iso)
+        return { result: base.filter(x => x.id !== Y.id).concat([mkDrop(Y.start, Y.start + (ev.end - ev.start))]), collisions: none };
       return { result: base.map(x => {
         if (x.id === d.id) return { ...x, start: Y.start, end: Y.start + (ev.end - ev.start) };
         if (x.id === Y.id) return { ...x, start: ev.start, end: ev.start + (Y.end - Y.start) };
@@ -901,6 +1198,10 @@ function CalendarApp() {
     const onKey = (e) => {
       const tag = (document.activeElement && document.activeElement.tagName) || "";
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      /* while a resolver is deciding, the keyboard must not mutate the board —
+         a cascade pause holds a working snapshot, and a delete/paste landing
+         mid-decision would be silently fought over on commit */
+      if (resolvingRef.current && e.key !== "Escape") return;
       const meta = e.metaKey || e.ctrlKey;
       const sel = selRef.current;
       if (e.key === "Escape") { setSelectedIds([]); setSelectedTrayId(null); setCtx(null); setMarquee(null); return; }
@@ -916,15 +1217,21 @@ function CalendarApp() {
       if (meta && (e.key === "v" || e.key === "V")) {
         const clip = clipboardRef.current; if (!clip.length) return;
         const working = eventsRef.current.slice();
-        const newIds = [];
+        const newIds = [], trayed = [], movedNote = [];
         clip.forEach(c => {
           const di = C.clamp(c.di, 0, 6), iso = days[di].iso, dur = c.end - c.start;
           const slot = freeSlot(working.concat(recurring), iso, c.start, dur);
+          if (slot == null) {   // day is full — never plant an overlap; park it in the tray instead
+            trayed.push({ id: C.uid("t"), title: c.title, duration: dur, typeId: c.typeId, notes: c.notes || "" });
+            return;
+          }
+          if (slot !== c.start) movedNote.push(`"${c.title}" → ${C.fmtTime(slot)}`);
           const ne = { id: C.uid("ev"), date: iso, start: slot, end: slot + dur, title: c.title, typeId: c.typeId, notes: c.notes || "" };
           working.push(ne); newIds.push(ne.id);
         });
-        setEvents(working); setSelectedIds(newIds);
-        toast(newIds.length + " pasted");
+        if (newIds.length) { setEvents(working); setSelectedIds(newIds); }
+        if (trayed.length) { setTray(tr => [...tr, ...trayed]); setTrayHidden(false); glowTray(trayed.map(t => t.id)); }
+        toast(`${newIds.length} pasted${movedNote.length ? ` (${movedNote.slice(0, 2).join(", ")}${movedNote.length > 2 ? "…" : ""})` : ""}${trayed.length ? ` · ${trayed.length} to tray (no room)` : ""}`);
         e.preventDefault(); return;
       }
       if (e.key === "Delete" || e.key === "Backspace") {
@@ -942,21 +1249,27 @@ function CalendarApp() {
   }, [days, recurring]);
 
   /* Esc closes whichever modal is open (the context menu handles its own) */
+  const resolvingRef = useRef(false);
+  useEffect(() => { resolvingRef.current = !!(collision || cascade); }, [collision, cascade]);
   useEffect(() => {
     if (!(editId || settingsOpen || rulesOpen || editTrayId || collision || cascade)) return;
     const onEsc = (e) => {
       if (e.key !== "Escape") return;
       setEditId(null); setSettingsOpen(false); setRulesOpen(false); setEditTrayId(null); setCollision(null); setCascade(null); setActiveTier(0);
+      setPreview(null);   // a hovered option's ghost preview must not outlive the popover
     };
     document.addEventListener("keydown", onEsc);
     return () => document.removeEventListener("keydown", onEsc);
   }, [editId, settingsOpen, rulesOpen, editTrayId, collision, cascade]);
 
+  /* nearest workable slot at-or-after `start`, else anywhere in the day —
+     or NULL when the day truly has no room. Never returns an overlapping
+     position; callers route the no-fit case to the tray instead. */
   function freeSlot(evList, iso, start, dur) {
     const gs = C.gaps(evList, iso, null);
-    for (const g of gs) { const s = Math.max(g[0], start); if (g[1] - s >= dur) return C.snap(s); }
-    for (const g of gs) { if (g[1] - g[0] >= dur) return C.snap(g[0]); }
-    return C.clamp(start, 0, C.DAY_MIN - dur);
+    for (const g of gs) { const s = C.snap(Math.max(g[0], start)); if (s >= g[0] && g[1] - s >= dur) return s; }
+    for (const g of gs) { const s = C.snap(g[0]) >= g[0] ? C.snap(g[0]) : g[0]; if (g[1] - s >= dur) return s; }
+    return null;
   }
 
   /* ---------- selection ---------- */
@@ -994,9 +1307,18 @@ function CalendarApp() {
     if (action === "rename") { setCtx(null); setSelectedIds([id]); setEditingTitleId(id); return; }
     if (action === "edit") { setCtx(null); setEditId(id); return; }
     if (action === "duplicate") {
-      const working = events.slice(); const newIds = [];
-      group.forEach(gid => { const g = events.find(x => x.id === gid); if (!g) return; const slot = freeSlot(working.concat(recurring), g.date, g.end, g.end - g.start); const ne = { ...delink(g), id: C.uid("ev"), start: slot, end: slot + (g.end - g.start) }; working.push(ne); newIds.push(ne.id); });
-      setEvents(working); setSelectedIds(newIds); setCtx(null); toast("Duplicated");
+      const working = events.slice(); const newIds = []; const trayed = [];
+      group.forEach(gid => {
+        const g = events.find(x => x.id === gid); if (!g) return;
+        const dur = g.end - g.start;
+        const slot = freeSlot(working.concat(recurring), g.date, g.end, dur);
+        if (slot == null) { trayed.push({ id: C.uid("t"), title: g.title, duration: dur, typeId: g.typeId, notes: g.notes || "" }); return; }
+        const ne = { ...delink(g), id: C.uid("ev"), start: slot, end: slot + dur };
+        working.push(ne); newIds.push(ne.id);
+      });
+      if (newIds.length) { setEvents(working); setSelectedIds(newIds); }
+      if (trayed.length) { setTray(tr => [...tr, ...trayed]); setTrayHidden(false); glowTray(trayed.map(t => t.id)); }
+      setCtx(null); toast(`Duplicated${trayed.length ? ` · ${trayed.length} to tray (no room)` : ""}`);
       return;
     }
     if (action === "tray") {
@@ -1043,10 +1365,15 @@ function CalendarApp() {
       setCtx(null); return;
     }
     if (action === "sweep") {
-      const n = events.filter(e => e.date === ev.date && !e.gcal).length;   // Google events stay — they're not ours to sweep
-      setEvents(evs => evs.filter(e => e.date !== ev.date || e.gcal));
+      /* sweep STASHES (recoverable), never deletes — Google events stay put */
+      const swept = events.filter(e => e.date === ev.date && !e.gcal);
+      const items = swept.map(g => ({ id: C.uid("t"), title: g.title, duration: g.end - g.start, typeId: g.typeId, notes: g.notes || "" }));
+      if (items.length) {
+        setTray(tr => [...tr, ...items]); setTrayHidden(false); setUnsortedCollapsed(false); glowTray(items.map(i => i.id));
+        setEvents(evs => evs.filter(e => e.date !== ev.date || e.gcal));
+      }
       setSelectedIds([]); setCtx(null);
-      toast("Swept " + n + (n === 1 ? " block" : " blocks") + " off that day");
+      toast("Swept " + items.length + (items.length === 1 ? " block" : " blocks") + " into the tray");
       return;
     }
   }
@@ -1194,6 +1521,7 @@ function CalendarApp() {
                 onSelectEvent={selectEvent} onOpenEvent={openEvent} onContextEvent={onContextEvent}
                 onTitleCommit={commitTitle}
                 onColPointerDown={onColPointerDown}
+                proposals={proposals.filter(p => p.kind !== "routine")} onProposalClick={approveProposal} onProposalReject={rejectProposal}
               />
             </React.Fragment>
           )}
@@ -1233,9 +1561,29 @@ function CalendarApp() {
         onClose={() => setCtx(null)} onAction={ctxAction} />}
       {editId && <EditModal ev={events.find(x => x.id === editId)} days={days} types={types} typeMap={typeMap}
         onClose={() => setEditId(null)}
-        onSave={(id, patch) => { setEvents(evs => evs.map(x => x.id === id ? { ...x, ...patch } : x)); setEditId(null); toast("Saved"); }}
-        onDelete={(id) => { setEvents(evs => evs.filter(x => x.id !== id)); setEditId(null); toast("Deleted"); }} />}
-      {settingsOpen && <SettingsModal types={types}
+        onSave={(id, patch) => {
+          /* the modal is a placement path like any other — a save that lands on
+             other blocks goes through the resolver, never silently overlaps */
+          const cur = events.find(x => x.id === id);
+          setEditId(null);
+          if (!cur) return;
+          const next = { ...cur, ...patch };
+          const timeChanged = next.date !== cur.date || next.start !== cur.start || next.end !== cur.end;
+          if (timeChanged && !C.isFree(allRef.current, next.date, next.start, next.end, id)) {
+            setEvents(evs => evs.map(x => x.id === id ? { ...x, title: next.title, typeId: next.typeId, notes: next.notes } : x));
+            openResolverFor({ mode: "move", id, title: next.title, color: typeMap[next.typeId]?.color }, next.date, next.start, next.end);
+            toast("That slot conflicts — pick how to resolve");
+            return;
+          }
+          setEvents(evs => evs.map(x => x.id === id ? next : x));
+          toast("Saved");
+        }}
+        onDelete={(id) => {
+          const g = events.find(x => x.id === id);
+          if (g && g.gcal) { toast("Google events can't be deleted here yet — remove it in Google Calendar"); setEditId(null); return; }
+          setEvents(evs => evs.filter(x => x.id !== id)); setEditId(null); toast("Deleted");
+        }} />}
+      {settingsOpen && <SettingsModal types={types} aiAuto={aiAuto} onAiAuto={setAiAuto}
         onClose={() => setSettingsOpen(false)}
         onSave={(rows) => { setTypes(rows); setSettingsOpen(false); toast("Types saved"); }}
         onReset={() => { const s = C.resetSeed(); if (window.GCAL) window.GCAL.disconnect(); try { localStorage.removeItem("gcal-connected"); } catch (e) {} setGcalOn(false); setEvents(s.events); setTypes(s.types); setTray(s.tray); setRules(s.rules || C.DEFAULT_RULES); setTraySections(s.traySections || []); setWeekOffset(0); setSettingsOpen(false); toast("Reset to sample week"); }} />}
@@ -1248,6 +1596,19 @@ function CalendarApp() {
         onDelete={(id) => { removeTray(id); setEditTrayId(null); toast("Removed from tray"); }} />}
       {collision && <CollisionModal collision={collision} at={collision.at ? { ...collision.at, tierOffset: 0, pairExtent: cascade ? 562 : undefined } : null} active={activeTier === 0} dim={!!cascade && activeTier !== 0} onActivate={() => goToTier(0)} onClose={() => { setCollision(null); setCascade(null); setActiveTier(0); setPreview(null); }} onChoose={collision.apply} onPreview={previewCollision} onPreviewEnd={clearPreview} />}
       {cascade && <ScootchStepModal key={"casc" + cascade.depth + "-" + cascade.task.moverId} cascade={cascade} active={activeTier === 1} dim={activeTier !== 1} onActivate={() => goToTier(1)} at={resolveAtRef.current ? { ...resolveAtRef.current, tierOffset: 286, pairExtent: 562 } : null} onPushNext={cascadePushNext} onShrink={cascadeShrink} onCancel={() => { setCascade(null); setCollision(null); setActiveTier(0); setPreview(null); }} onPreview={previewCascade} onPreviewEnd={clearPreview} />}
+
+      {proposals.length > 0 && (
+        <div className="cal-proposals">
+          <div className="cp-head">⟡ AI proposals</div>
+          {proposals.map(p => (
+            <div key={p.id} className="cp-row">
+              <span className="cp-title">{p.kind === "routine" ? "↻ " : ""}{p.title}{p.iso ? ` · ${p.iso.slice(5)} ${C.fmtTime(p.start)}` : " (routine)"}</span>
+              <button className="cp-ok" onClick={() => approveProposal(p.id)}>{p.kind === "routine" ? "Apply" : "Review"}</button>
+              <button className="cp-x" onClick={() => rejectProposal(p.id)} title="Dismiss">✕</button>
+            </div>
+          ))}
+        </div>
+      )}
 
       <Toasts toasts={toasts} />
 

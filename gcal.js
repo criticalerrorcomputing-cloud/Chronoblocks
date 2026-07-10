@@ -31,12 +31,13 @@
   const minsOf = d => d.getHours() * 60 + d.getMinutes();
 
   /* Build an RFC3339 local datetime ("2026-06-15T09:00:00-07:00") from a
-     Chronoblocks date + minute offset, using the browser's local offset for
-     that wall-clock instant (so DST is handled by the Date itself). 1440 rolls
-     to next-day 00:00. */
+     Chronoblocks date + minute offset. Built from WALL-CLOCK components — a
+     9:00 AM block is 9:00 AM even on a DST-transition day (adding elapsed ms
+     would shift it an hour). 1440 rolls to next-day 00:00 via day arithmetic. */
   function localRFC3339(dateIso, minutes) {
-    let d = new Date(dateIso + "T00:00:00");
-    d = new Date(d.getTime() + minutes * 60000);          // add the offset as real minutes
+    const [y, mo, da] = dateIso.split("-").map(Number);
+    const dayAdd = Math.floor(minutes / 1440), m = minutes % 1440;
+    const d = new Date(y, mo - 1, da + dayAdd, Math.floor(m / 60), m % 60, 0);
     const off = -d.getTimezoneOffset(), sign = off >= 0 ? "+" : "-", oa = Math.abs(off);
     return d.getFullYear() + "-" + p2(d.getMonth() + 1) + "-" + p2(d.getDate())
       + "T" + p2(d.getHours()) + ":" + p2(d.getMinutes()) + ":00"
@@ -59,8 +60,11 @@
     // same calendar day? (compare local Y-M-D of start vs end)
     const sameDay = s.getFullYear() === e.getFullYear() && s.getMonth() === e.getMonth() && s.getDate() === e.getDate();
     if (!sameDay) {
-      // ends the next midnight is fine as an end-of-day block; anything longer is multi-day
-      const endsAtMidnight = endMin === 0 && (e.getTime() - s.getTime()) <= DAY_MIN * 60000;
+      // ends the next midnight is fine as an end-of-day block; anything longer is
+      // multi-day. Compare CALENDAR dates (not elapsed ms — DST days aren't 24h).
+      const nextDay = new Date(s.getFullYear(), s.getMonth(), s.getDate() + 1);
+      const endsAtMidnight = endMin === 0 &&
+        e.getFullYear() === nextDay.getFullYear() && e.getMonth() === nextDay.getMonth() && e.getDate() === nextDay.getDate();
       if (endsAtMidnight) endMin = DAY_MIN;
       else return { skip: "multi-day", id: ev.id, title, start: st.dateTime, end: en.dateTime };
     }
@@ -187,6 +191,17 @@
       body: JSON.stringify(mapToGoogle(block))
     });
   }
+  /* create a brand-new Google event from a local block — the returned object
+     carries the id/etag the caller must adopt as gid/etag/gBase */
+  async function insertEvent(block, calendarId) {
+    return api("/calendars/" + encodeURIComponent(calendarId || block.gcalId || "primary") + "/events", {
+      method: "POST", body: JSON.stringify(mapToGoogle(block))
+    });
+  }
+  async function deleteEvent(block) {
+    if (!block.gid) throw new Error("event has no Google id");
+    return api("/calendars/" + encodeURIComponent(block.gcalId || "primary") + "/events/" + encodeURIComponent(block.gid), { method: "DELETE" });
+  }
 
-  window.GCAL = { mapToBlock, mapToGoogle, localRFC3339, localTz, init, ready, whenReady, connect, connected, disconnect, listRange, patchEvent, SCOPE };
+  window.GCAL = { mapToBlock, mapToGoogle, localRFC3339, localTz, init, ready, whenReady, connect, connected, disconnect, listRange, patchEvent, insertEvent, deleteEvent, SCOPE };
 })();

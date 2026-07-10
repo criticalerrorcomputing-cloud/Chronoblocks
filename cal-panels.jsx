@@ -270,7 +270,7 @@ function EditModal({ ev, days, types, typeMap, onClose, onSave, onDelete }) {
 }
 
 /* ---------- SETTINGS (event types) ---------- */
-function SettingsModal({ types, onClose, onSave, onReset }) {
+function SettingsModal({ types, aiAuto, onAiAuto, onClose, onSave, onReset }) {
   const [rows, setRows] = usePState(types.map(t => ({ ...t })));
   const set = (i, k, v) => setRows(rows.map((r, j) => j === i ? { ...r, [k]: v } : r));
   const add = () => setRows([...rows, { id: window.CHRONO.uid("ty"), name: "New type", color: "#22d3ee" }]);
@@ -295,6 +295,17 @@ function SettingsModal({ types, onClose, onSave, onReset }) {
             ))}
           </div>
           <button className="settings-add" onClick={add}>+ Add type</button>
+
+          <div className="settings-ai">
+            <div className="settings-note" style={{ marginBottom: 6 }}>AI assistant permissions</div>
+            <label className="ai-toggle">
+              <input type="checkbox" checked={!!aiAuto} onChange={(e) => onAiAuto && onAiAuto(e.target.checked)} />
+              <span><b>Let AI auto-resolve conflicts</b> — off by default. When off, an AI can add blocks and routines
+                and edit details freely, but anything that would collide with your existing blocks becomes a
+                <b> pending proposal</b>: you review and approve it in the conflict resolver. When on, the AI may
+                apply simple one-shot fixes (jump / squeeze / park) itself; step-by-step scootches always ask you.</span>
+            </label>
+          </div>
         </div>
         <div className="modal-foot" style={{ justifyContent: "space-between" }}>
           <button className="settings-danger" onClick={onReset}>Reset everything to sample week</button>
@@ -575,7 +586,7 @@ function ScootchStepModal({ cascade, active, dim, onActivate, at, onPushNext, on
   const ns = dir === "up" ? (P ? P.end : 0) : ds;
   const ne = dir === "up" ? de : (P ? P.start : C.DAY_MIN);
   const shrinkDur = ne - ns, shrinkOk = shrinkDur >= C.MIN_DUR;
-  const canPush = P && !P.locked;
+  const canPush = P && !P.locked && !cascade.offDay;   // off-day: pushing would apply an off-grid position — shrink/cancel only
   const interactive = active !== false;
 
   return (
