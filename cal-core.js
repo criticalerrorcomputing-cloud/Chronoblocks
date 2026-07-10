@@ -142,41 +142,60 @@
      needs at least a 5-minute gap). ---- */
   /* push a specific block to a boundary and cascade onto whatever it then
      hits (works even when the block is fully swallowed by the drop). */
-  /* Feasibility gates for a cascading push. The continuation scan uses FULL
-     overlap of the landing span (not just edge-straddling) so blocks fully
-     CONTAINED in the landing are counted as dominoes too, and a locked block
-     anywhere in the landing fails the gate — matching what the step engine
-     (scootchConflict) will actually hit, so we never offer an option that
-     stalls on a wall the gate didn't see. */
+  /* Feasibility gates for a cascading push, modeled as a STACK: the pushed
+     block and everything displaced compresses toward the day edge, and every
+     block whose span the growing stack swallows JOINS the stack — so sibling
+     volumes are all accounted (40 min of blocks can't "fit" in 30 min of
+     room) and a locked block anywhere in the stack's path fails the gate.
+     This mirrors what the step engine + drain backstop will actually execute,
+     so a gate-approved option can't dead-end on geometry the gate never saw. */
   function pushUpFrom(events, iso, excludeId, blockId, ceil) {
     const evs = dayEvents(events, iso, excludeId);
-    const moved = {}; let curId = blockId, curCeil = ceil;
-    while (curId) {
-      const ev = events.find(e => e.id === curId);
-      if (!ev || ev.locked) return { ok: false };
-      const d = ev.end - ev.start, ns = curCeil - d;
+    const seed = evs.find(e => e.id === blockId);
+    if (!seed || seed.locked) return { ok: false };
+    const inStack = new Set([blockId]);
+    let cur = ceil;                        // bottom edge of the descending stack
+    let queue = [seed];
+    const moved = {};
+    while (queue.length) {
+      queue.sort((a, b) => b.end - a.end); // place lowest-sitting first, preserving vertical order
+      const ev = queue.shift();
+      const d = ev.end - ev.start, ns = cur - d;
       if (ns < 0) return { ok: false };
-      moved[curId] = { id: curId, start: ns, end: curCeil };
-      const inLanding = evs.filter(e => e.id !== curId && !moved[e.id] && overlaps(ns, curCeil, e.start, e.end));
-      if (inLanding.some(e => e.locked)) return { ok: false };
-      const above = inLanding.sort((a, b) => b.end - a.end)[0];
-      if (above) { curId = above.id; curCeil = ns; } else curId = null;
+      moved[ev.id] = { id: ev.id, start: ns, end: cur };
+      cur = ns;
+      for (const e of evs) {
+        if (inStack.has(e.id)) continue;
+        if (overlaps(cur, ceil, e.start, e.end)) {
+          if (e.locked) return { ok: false };
+          inStack.add(e.id); queue.push(e);
+        }
+      }
     }
     return { ok: true, muts: Object.values(moved) };
   }
   function pushDownFrom(events, iso, excludeId, blockId, floor) {
     const evs = dayEvents(events, iso, excludeId);
-    const moved = {}; let curId = blockId, curFloor = floor;
-    while (curId) {
-      const ev = events.find(e => e.id === curId);
-      if (!ev || ev.locked) return { ok: false };
-      const d = ev.end - ev.start, ne = curFloor + d;
+    const seed = evs.find(e => e.id === blockId);
+    if (!seed || seed.locked) return { ok: false };
+    const inStack = new Set([blockId]);
+    let cur = floor;                       // top edge of the ascending stack
+    let queue = [seed];
+    const moved = {};
+    while (queue.length) {
+      queue.sort((a, b) => a.start - b.start);
+      const ev = queue.shift();
+      const d = ev.end - ev.start, ne = cur + d;
       if (ne > DAY_MIN) return { ok: false };
-      moved[curId] = { id: curId, start: curFloor, end: ne };
-      const inLanding = evs.filter(e => e.id !== curId && !moved[e.id] && overlaps(curFloor, ne, e.start, e.end));
-      if (inLanding.some(e => e.locked)) return { ok: false };
-      const below = inLanding.sort((a, b) => a.start - b.start)[0];
-      if (below) { curId = below.id; curFloor = ne; } else curId = null;
+      moved[ev.id] = { id: ev.id, start: cur, end: ne };
+      cur = ne;
+      for (const e of evs) {
+        if (inStack.has(e.id)) continue;
+        if (overlaps(floor, cur, e.start, e.end)) {
+          if (e.locked) return { ok: false };
+          inStack.add(e.id); queue.push(e);
+        }
+      }
     }
     return { ok: true, muts: Object.values(moved) };
   }
@@ -438,19 +457,27 @@
   /* the next block a mover sitting at [ds,de] runs into, in the push
      direction — used by the step-wise cascade to find the next domino */
   /* Every free block overlapping the slid span [s,e), as feasibility-gated
-     push tasks — or null if ANY of them is locked / won't fit. The old code
-     gated only the FIRST overlapper, so a scootch could commit a real overlap
-     with the second one; every overlapper must be a domino. */
+     push tasks — or null if ANY of them is locked / won't fit. Gated
+     CUMULATIVELY: each push is simulated onto a working copy before the next
+     is gated (so siblings can't all claim the same landing), and boundaries
+     are STACKED (each advanced past the previous block) so the dominoes keep
+     their vertical order and don't pause on each other at execution. */
   function slidPushes(events, evs, iso, excludeId, s, e, dir, skipIds) {
     const ov = evs.filter(x => !skipIds.includes(x.id) && overlaps(s, e, x.start, x.end))
       .sort((a, b) => dir === "up" ? b.end - a.end : a.start - b.start);
     const tasks = [];
+    let sim = events;
+    let boundary = dir === "up" ? s : e;
     for (const x of ov) {
       if (x.locked) return null;
-      const ok = dir === "up" ? pushUpFrom(events, iso, excludeId, x.id, s).ok
-                              : pushDownFrom(events, iso, excludeId, x.id, e).ok;
-      if (!ok) return null;
-      tasks.push({ moverId: x.id, dir, boundary: dir === "up" ? s : e });
+      const r = dir === "up" ? pushUpFrom(sim, iso, excludeId, x.id, boundary)
+                             : pushDownFrom(sim, iso, excludeId, x.id, boundary);
+      if (!r.ok) return null;
+      tasks.push({ moverId: x.id, dir, boundary });
+      const byId = {}; r.muts.forEach(m => { byId[m.id] = m; });
+      sim = sim.map(ev2 => byId[ev2.id] ? { ...ev2, start: byId[ev2.id].start, end: byId[ev2.id].end } : ev2);
+      const dx = x.end - x.start;
+      boundary = dir === "up" ? boundary - dx : boundary + dx;
     }
     return tasks;
   }

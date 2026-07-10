@@ -215,6 +215,7 @@ function CalendarApp() {
       if (window.GCAL) window.GCAL.disconnect();
       try { localStorage.removeItem("gcal-connected"); } catch (e2) {}
       setGcalOn(false);
+      setProposals([]);            // proposals reference the OLD board's blocks
       setEvents(s.events); setTray(s.tray); setTypes(s.types);
       setRules(s.rules); setTraySections(s.traySections); setWeekOffset(s.weekOffset);
       setSelectedIds([]); setCollision(null); setCascade(null); setActiveTier(0); setPreview(null);
@@ -243,6 +244,9 @@ function CalendarApp() {
 
   async function refreshGcal() {
     const G = window.GCAL; if (!G) return { count: 0, skipped: 0, range: "" };
+    /* never mutate the board under an open resolver/cascade — the options on
+       screen were computed against the board the user is looking at */
+    if (resolvingRef.current) return { count: 0, skipped: 0, range: "", deferred: true };
     const first = new Date(days[0].iso + "T00:00:00");
     const last = new Date(days[days.length - 1].iso + "T00:00:00"); last.setDate(last.getDate() + 1);
     const { blocks, skipped } = await G.listRange(first.toISOString(), last.toISOString());
@@ -441,39 +445,99 @@ function CalendarApp() {
     if (!b || typeof b !== "object") return null;
     const date = String(b.date || "");
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return null;
+    if (C.isoOf(C.dateFromIso(date)) !== date) return null;   // reject non-existent dates ("2026-02-31")
     const start = sanTime(b.start, 0, C.DAY_MIN - C.MIN_DUR);
     const end = Math.max(start + C.MIN_DUR, sanTime(b.end != null ? b.end : start + (Number(b.dur) || 60), start + C.MIN_DUR, C.DAY_MIN));
     const typeId = typesRef.current.some(t => t.id === b.typeId) ? b.typeId : typesRef.current[0].id;
     return { date, start, end, typeId, title: String(b.title || "Untitled").slice(0, 120), notes: String(b.notes || "").slice(0, 2000) };
   };
+  /* a routine from the outside world: everything sanitized, id/typeId assigned
+     LAST so a caller can never override them or smuggle arbitrary keys */
+  const sanRule = (input, base) => {
+    const src = { ...(base || {}), ...(input || {}) };
+    if (!src.title || !Array.isArray(src.segments) || !src.segments.length) return null;
+    const segments = [];
+    for (const s of src.segments.slice(0, 12)) {
+      const st = sanTime(s && s.start, 0, C.DAY_MIN - C.MIN_DUR);
+      const en = sanTime(s && s.end, st + C.MIN_DUR, C.DAY_MIN);
+      if (!(en > st)) return null;
+      segments.push({ start: st, end: en });
+    }
+    const r = { title: String(src.title).slice(0, 120), segments };
+    if (src.freq != null) r.freq = String(src.freq).slice(0, 40);
+    if (src.days != null && Array.isArray(src.days)) r.days = src.days.map(Number).filter(n => n >= 0 && n <= 6);
+    if (typeof src.enabled === "boolean") r.enabled = src.enabled;
+    if (src.code != null) {
+      const code = String(src.code).slice(0, 4000);
+      if (C.ruleCodeError && C.ruleCodeError(code)) return null;
+      r.code = code;
+    }
+    r.typeId = typesRef.current.some(t => t.id === src.typeId) ? src.typeId : (base ? base.typeId : typesRef.current[0].id);
+    r.id = base ? base.id : C.uid("rule");
+    return r;
+  };
+  /* the REAL board for a target date: all events (any week) + that week's
+     routine walls — never validate against the visible week only, or an AI
+     placement one week out sails through a locked Sleep routine */
+  const boardFor = (iso) => {
+    try { return eventsRef.current.concat(C.recurringFor(rulesRef.current, C.weekDates(C.mondayOf(C.dateFromIso(iso))))); }
+    catch (e) { return eventsRef.current; }
+  };
   const optSummary = (o) => ({ key: o.key, kind: o.kind, label: o.label, desc: o.desc || "", start: o.start, end: o.end });
-  /* one-shot option kinds an AI is allowed to auto-apply when the toggle is ON
-     (scootch needs step-wise human confirmation, so it's never auto-picked) */
-  const AI_AUTO_ORDER = ["jump", "squeeze", "park", "shove", "stash"];
+  /* one-shot option kinds an AI may auto-apply when the toggle is ON — exactly
+     the set the Settings copy promises. Shove/stash move or remove the CLIENT'S
+     blocks, and scootch needs step-wise confirmation: those always ask. */
+  const AI_AUTO_ORDER = ["jump", "squeeze", "park"];
 
   function addProposal(p) {
     setProposals(ps => [...ps.filter(x => x.id !== p.id), p]);
     toast(`AI proposed "${p.title}" — click the ghost to review`);
   }
   function rejectProposal(id) { setProposals(ps => ps.filter(x => x.id !== id)); toast("Proposal dismissed"); }
+  /* Reviewing a proposal does NOT consume it — an Escape/cancel leaves the
+     ghost in place, indistinguishable from before the click. The proposal is
+     removed only when its placement actually COMMITS (consumeTray for tray-
+     kind; the position-match prune effect for move-kind), or on explicit ✕. */
   function approveProposal(id) {
     const p = proposalsRef.current.find(x => x.id === id); if (!p) return;
-    setProposals(ps => ps.filter(x => x.id !== id));
     if (p.kind === "routine") {
+      setProposals(ps => ps.filter(x => x.id !== id));
       setRules(rs => p.replaceId ? rs.map(x => x.id === p.replaceId ? p.rule : x) : [...rs, p.rule]);
       toast(`Routine "${p.rule.title}" ${p.replaceId ? "updated" : "added"}`);
       return;
     }
     const api = apiRef.current;
-    if (p.kind === "move") api.openResolverFor({ mode: "move", id: p.blockId, title: p.title, color: (typeMap[p.typeId] || {}).color }, p.iso, p.start, p.end);
-    else api.openResolverFor({ mode: "tray", trayItem: { id: p.id, title: p.title, typeId: p.typeId, notes: p.notes || "" } }, p.iso, p.start, p.end);
+    if (p.kind === "move") {
+      if (!eventsRef.current.some(x => x.id === p.blockId)) {   // block was deleted/undone since the AI asked
+        setProposals(ps => ps.filter(x => x.id !== id));
+        toast("That block no longer exists — proposal dropped");
+        return;
+      }
+      api.openResolverFor({ mode: "move", id: p.blockId, title: p.title, color: (typeMap[p.typeId] || {}).color }, p.iso, p.start, p.end);
+    } else {
+      api.openResolverFor({ mode: "tray", trayItem: { id: p.id, title: p.title, typeId: p.typeId, notes: p.notes || "" } }, p.iso, p.start, p.end);
+    }
   }
+  /* prune proposals that resolved or lost their subject: a move whose block is
+     gone, or whose block already sits at the proposed slot (= committed) */
+  useEffect(() => {
+    setProposals(ps => {
+      const next = ps.filter(p => {
+        if (p.kind !== "move") return true;
+        const b = events.find(x => x.id === p.blockId);
+        if (!b) return false;
+        if (b.date === p.iso && b.start === p.start && b.end === p.end) return false;
+        return true;
+      });
+      return next.length === ps.length ? ps : next;
+    });
+  }, [events]);
 
   /* try to auto-resolve a conflicting placement (toggle ON): apply the best
      ONE-SHOT option; scootch-only conflicts still go to the human. */
   function aiAutoPlace(spec, iso, start, end) {
     const excl = spec.mode === "move" ? spec.id : null;
-    const res = C.resolveDrop(allRef.current, iso, start, end - start, excl);
+    const res = C.resolveDrop(boardFor(iso), iso, start, end - start, excl);
     if (res.ok) { apiRef.current.openResolverFor(spec, iso, start, end); return { ok: true, placed: { iso, start: res.start, end: res.end } }; }
     for (const kind of AI_AUTO_ORDER) {
       const opt = (res.options || []).find(o => o.kind === kind);
@@ -488,11 +552,18 @@ function CalendarApp() {
     return null;   // only step-wise options exist — even auto mode defers to the human
   }
 
-  /* routine conflict scan — next 28 days' generated instances vs real events */
+  /* routine conflict scan — generated instances vs real events, out to the
+     LAST scheduled event (min 4 weeks, capped at a year) so a conflict weeks
+     away can't slip past a fixed 28-day horizon */
   function routineConflicts(rule) {
     const out = [];
-    for (let w = 0; w < 4; w++) {
-      const ds = C.weekDates(C.addWeeks(C.mondayOf(new Date()), w));
+    let maxIso = null;
+    eventsRef.current.forEach(e => { if (!maxIso || e.date > maxIso) maxIso = e.date; });
+    const mon = C.mondayOf(new Date());
+    const weeks = Math.min(52, Math.max(4,
+      maxIso ? Math.ceil((C.dateFromIso(maxIso).getTime() - mon.getTime()) / (7 * 86400000)) + 1 : 4));
+    for (let w = 0; w < weeks; w++) {
+      const ds = C.weekDates(C.addWeeks(mon, w));
       const inst = C.recurringFor([rule], ds);
       for (const r of inst)
         for (const e of eventsRef.current)
@@ -509,14 +580,19 @@ function CalendarApp() {
     openResolverFor: (...a) => openResolverFor(...a),
     applyResolution: (...a) => applyResolution(...a),
     createBlock(input) {
+      if (resolvingRef.current) return { ok: false, busy: true, reason: "the client is resolving a conflict — retry when the resolver closes" };
       const b = sanBlock(input); if (!b) return { ok: false, error: "invalid block — need {title, date:'YYYY-MM-DD', start, end|dur (minutes)}" };
-      if (C.isFree(allRef.current, b.date, b.start, b.end, null)) {
+      const board = boardFor(b.date);
+      if (C.isFree(board, b.date, b.start, b.end, null)) {
         const id = C.uid("ev");
-        setEvents(evs => [...evs, { id, ...b }]);
+        /* eager ref update: a second same-tick call must see this block, or
+           two AI calls both pass isFree and stack (React refs update post-render) */
+        eventsRef.current = [...eventsRef.current, { id, ...b }];
+        setEvents(evs => evs.some(x => x.id === id) ? evs : [...evs, { id, ...b }]);
         toast(`AI added "${b.title}" · ${C.fmtTime(b.start)}`);
         return { ok: true, id, placed: { date: b.date, start: b.start, end: b.end } };
       }
-      const res = C.resolveDrop(allRef.current, b.date, b.start, b.end - b.start, null);
+      const res = C.resolveDrop(board, b.date, b.start, b.end - b.start, null);
       if (aiAutoRef.current) {
         const auto = aiAutoPlace({ mode: "tray", trayItem: { id: C.uid("p"), title: b.title, typeId: b.typeId, notes: b.notes } }, b.date, b.start, b.end);
         if (auto) return auto;
@@ -526,22 +602,37 @@ function CalendarApp() {
       return { ok: false, pending: true, proposalId: pid, reason: "conflicts — needs the client's approval", options: (res.options || []).map(optSummary) };
     },
     editBlock(id, patch) {
+      if (resolvingRef.current) return { ok: false, busy: true, reason: "the client is resolving a conflict — retry when the resolver closes" };
       const cur = eventsRef.current.find(x => x.id === id);
       if (!cur) return { ok: false, error: "no block with id " + id };
-      const next = sanBlock({ ...cur, ...patch }); if (!next) return { ok: false, error: "invalid patch" };
-      const timeChanged = next.date !== cur.date || next.start !== cur.start || next.end !== cur.end;
-      if (!timeChanged || C.isFree(allRef.current, next.date, next.start, next.end, id)) {
+      const p = patch || {};
+      /* sanitize ONLY the fields the patch actually carries — a title-only edit
+         must never re-snap a Google event's raw times (that would silently
+         PATCH the user's real calendar to times nobody chose) */
+      const timePatch = ("date" in p) || ("start" in p) || ("end" in p) || ("dur" in p);
+      let next;
+      if (timePatch) { next = sanBlock({ ...cur, ...p }); if (!next) return { ok: false, error: "invalid patch" }; }
+      else next = {
+        date: cur.date, start: cur.start, end: cur.end,
+        title: "title" in p ? String(p.title || cur.title).slice(0, 120) : cur.title,
+        typeId: ("typeId" in p && typesRef.current.some(t => t.id === p.typeId)) ? p.typeId : cur.typeId,
+        notes: "notes" in p ? String(p.notes || "").slice(0, 2000) : cur.notes,
+      };
+      const timeChanged = timePatch && (next.date !== cur.date || next.start !== cur.start || next.end !== cur.end);
+      if (!timeChanged || C.isFree(boardFor(next.date), next.date, next.start, next.end, id)) {
+        eventsRef.current = eventsRef.current.map(x => x.id === id ? { ...x, ...next } : x);   // eager, for same-tick callers
         setEvents(evs => evs.map(x => x.id === id ? { ...x, ...next } : x));
         toast(`AI updated "${next.title}"`);
         return { ok: true };
       }
       // the new slot collides — apply the harmless fields, gate the move
+      eventsRef.current = eventsRef.current.map(x => x.id === id ? { ...x, title: next.title, typeId: next.typeId, notes: next.notes } : x);
       setEvents(evs => evs.map(x => x.id === id ? { ...x, title: next.title, typeId: next.typeId, notes: next.notes } : x));
       if (aiAutoRef.current) {
         const auto = aiAutoPlace({ mode: "move", id, title: next.title, color: (typeMap[next.typeId] || {}).color }, next.date, next.start, next.end);
         if (auto) return auto;
       }
-      const res = C.resolveDrop(allRef.current, next.date, next.start, next.end - next.start, id);
+      const res = C.resolveDrop(boardFor(next.date), next.date, next.start, next.end - next.start, id);
       const pid = C.uid("p");
       addProposal({ id: pid, kind: "move", blockId: id, title: next.title, typeId: next.typeId, iso: next.date, start: next.start, end: next.end });
       return { ok: false, pending: true, proposalId: pid, reason: "that slot conflicts — needs the client's approval", options: (res.options || []).map(optSummary) };
@@ -552,28 +643,30 @@ function CalendarApp() {
       return apiRef.current.editBlock(id, { date, start, end: (Number(start) || 0) + (cur.end - cur.start) });
     },
     createRoutine(rule) {
-      if (!rule || !rule.title || !Array.isArray(rule.segments) || !rule.segments.length)
-        return { ok: false, error: "invalid routine — need {title, segments:[{start,end}], freq?}" };
-      const r = { id: C.uid("rule"), typeId: typesRef.current.some(t => t.id === rule.typeId) ? rule.typeId : typesRef.current[0].id,
-        ...rule, title: String(rule.title).slice(0, 120),
-        segments: rule.segments.map(s => ({ start: sanTime(s.start, 0, C.DAY_MIN - C.MIN_DUR), end: sanTime(s.end, C.MIN_DUR, C.DAY_MIN) })) };
+      if (resolvingRef.current) return { ok: false, busy: true, reason: "the client is resolving a conflict — retry when the resolver closes" };
+      const r = sanRule(rule, null);
+      if (!r) return { ok: false, error: "invalid routine — need {title, segments:[{start,end}], freq?} with sane times" };
       const conflicts = routineConflicts(r);
-      if (conflicts.length && !aiAutoRef.current) {
+      /* routines have no one-shot resolver equivalent — a conflicting routine
+         ALWAYS waits for the client, even in auto mode */
+      if (conflicts.length) {
         const pid = C.uid("p");
         setProposals(ps => [...ps, { id: pid, kind: "routine", title: r.title, rule: r }]);
         toast(`AI proposed routine "${r.title}" — ${conflicts.length} conflict${conflicts.length === 1 ? "" : "s"}, approve in the panel`);
         return { ok: false, pending: true, proposalId: pid, conflicts };
       }
       setRules(rs => [...rs, r]);
-      toast(`AI added routine "${r.title}"${conflicts.length ? ` (${conflicts.length} overlaps left visible)` : ""}`);
+      toast(`AI added routine "${r.title}"`);
       return { ok: true, id: r.id, conflicts };
     },
     editRoutine(id, patch) {
+      if (resolvingRef.current) return { ok: false, busy: true, reason: "the client is resolving a conflict — retry when the resolver closes" };
       const cur = rulesRef.current.find(r => r.id === id);
       if (!cur) return { ok: false, error: "no routine with id " + id };
-      const r = { ...cur, ...patch, id };
+      const r = sanRule(patch, cur);
+      if (!r) return { ok: false, error: "invalid patch — routine times/segments failed validation" };
       const conflicts = routineConflicts(r);
-      if (conflicts.length && !aiAutoRef.current) {
+      if (conflicts.length) {
         const pid = C.uid("p");
         setProposals(ps => [...ps, { id: pid, kind: "routine", title: r.title, rule: r, replaceId: id }]);
         return { ok: false, pending: true, proposalId: pid, conflicts };
@@ -874,7 +967,7 @@ function CalendarApp() {
   function openResolverFor(spec, iso, start, end) {
     const dur = end - start;
     const excl = spec.mode === "move" ? spec.id : null;
-    const res = C.resolveDrop(allRef.current, iso, start, dur, excl);
+    const res = C.resolveDrop(boardFor(iso), iso, start, dur, excl);   // boardFor: routine walls exist on EVERY week, not just the visible one
     const d = spec.mode === "move"
       ? { mode: "move", id: spec.id, dur, title: spec.title, color: spec.color, live: { di: dayIndexOf(iso), start, end } }
       : { mode: "tray", trayItem: spec.trayItem, dur, title: spec.trayItem.title, color: typeMap[spec.trayItem.typeId]?.color, live: { di: dayIndexOf(iso), start, end } };
@@ -889,8 +982,36 @@ function CalendarApp() {
     openCollision(res, d, iso);
     return false;
   }
+  /* APPLY-TIME REVALIDATION — options carry geometry computed at drop time; if
+     the board changed underneath (a Google pull, an async writer), committing
+     them would stack blocks. Simulate the option's final day on the CURRENT
+     board; any overlap → the option is stale. (Scootch validates itself at the
+     cascade's drain backstop, so it's exempt here.) */
+  function resolutionStale(opt, d, iso) {
+    if (opt.kind === "scootch") return false;
+    const { result } = collisionResult(opt, d, iso);
+    const solid = result.filter(x => x && x.date === iso);
+    const walls = boardFor(iso).filter(x => x.recurring && x.date === iso);
+    const all2 = solid.concat(walls.filter(w2 => !solid.some(s2 => s2.id === w2.id)));
+    for (let i = 0; i < all2.length; i++) for (let j = i + 1; j < all2.length; j++) {
+      const a = all2[i], b = all2[j];
+      if (a.recurring && b.recurring) continue;                      // pre-existing wall geometry isn't ours
+      if (opt.kind === "stash" && (opt.stashIds || []).some(sid => sid === a.id || sid === b.id)) continue;
+      if (C.overlaps(a.start, a.end, b.start, b.end)) return true;
+    }
+    return false;
+  }
   function applyResolution(opt, d, iso) {
     setPreview(null);
+    if (resolutionStale(opt, d, iso)) {
+      /* the world moved between offer and click — refresh the options rather
+         than committing a collision the user never saw */
+      setCollision(null); setCascade(null); setActiveTier(0);
+      toast("The board changed — here are fresh options");
+      const spec = d.mode === "move" ? { mode: "move", id: d.id, title: d.title, color: d.color } : { mode: "tray", trayItem: d.trayItem };
+      openResolverFor(spec, iso, opt.originStart != null ? opt.originStart : opt.start, opt.originEnd != null ? opt.originEnd : opt.end);
+      return;
+    }
     /* scootch opens the step-by-step cascade (tier two) — keep tier one on
        screen, locked to the chosen option, so the two tiers read left→right */
     if (opt.kind === "scootch") {
@@ -943,16 +1064,33 @@ function CalendarApp() {
      ============================================================ */
   /* Commit as a DELTA of only the blocks the cascade actually touched — never
      a whole-board replace from the snapshot, so anything the user (or a Google
-     pull) changed elsewhere while a step was paused survives the commit. */
-  function commitCascade(working, trayId, depth, touched) {
+     pull) changed elsewhere while a step was paused survives the commit.
+     The merged result is validated against the LIVE board first: the drain
+     backstop verified the cascade's snapshot, but a block created while a step
+     was paused isn't in that snapshot — if the merge would overlap, we re-enter
+     the cascade on the merged board (which pauses for approval) instead. */
+  function commitCascade(working, trayId, depth, touched, iso) {
     const tset = touched instanceof Set ? touched : new Set(touched || []);
-    setEvents(evs => {
-      const byId = {};
-      working.forEach(x => { if (!x.recurring && tset.has(x.id)) byId[x.id] = x; });
-      const next = evs.map(x => byId[x.id] || x);
-      Object.keys(byId).forEach(id => { if (!evs.some(e => e.id === id)) next.push(byId[id]); });
-      return next;
-    });
+    const byId = {};
+    working.forEach(x => { if (!x.recurring && tset.has(x.id)) byId[x.id] = x; });
+    /* the cascade owns GEOMETRY only — a title/notes edit made while a step
+       was paused belongs to the user and survives the commit */
+    const merged = eventsRef.current.map(x => byId[x.id] ? { ...x, date: byId[x.id].date, start: byId[x.id].start, end: byId[x.id].end } : x);
+    Object.keys(byId).forEach(id => { if (!merged.some(e => e.id === id)) merged.push(byId[id]); });
+    if (iso) {
+      const day = merged.concat(boardFor(iso).filter(x => x.recurring)).filter(e => e.date === iso);
+      for (let i = 0; i < day.length; i++) for (let j = i + 1; j < day.length; j++) {
+        const a = day[i], b = day[j];
+        if (!(tset.has(a.id) || tset.has(b.id))) continue;
+        if (C.overlaps(a.start, a.end, b.start, b.end)) {
+          toast("Something moved while you decided — one more step");
+          advanceCascade(merged.concat(boardFor(iso).filter(x => x.recurring)), [], iso, trayId, depth, [...tset]);
+          return;
+        }
+      }
+    }
+    eventsRef.current = merged;                          // eager, so same-tick readers see the commit
+    setEvents(merged);
     if (trayId) { setTray(tr => tr.filter(x => x.id !== trayId)); setSelectedTrayId(null); }
     setCascade(null); setCollision(null); setActiveTier(0); setPreview(null);
     toast(depth > 1 ? `Scootched ${depth} blocks into place` : "Scootched into place");
@@ -999,11 +1137,34 @@ function CalendarApp() {
         else if (bFree) { pushee = b; other = a; }
         if (pushee) break outer;
       }
-      if (!pushee || ++synth > 40) break;
-      const dir = (pushee.start + pushee.end) / 2 >= (other.start + other.end) / 2 ? "down" : "up";
-      q.push({ moverId: pushee.id, dir, boundary: dir === "down" ? other.end : other.start });
+      if (!pushee) break;
+      /* pick a direction that stays on the day — if the natural (center-based)
+         direction runs off-grid but the opposite fits, flip it rather than
+         dead-ending the whole approved chain in an un-pushable pause */
+      const mkTask = (dir2) => {
+        const boundary = dir2 === "down" ? other.end : other.start;
+        const dur2 = pushee.end - pushee.start;
+        const ds2 = dir2 === "up" ? boundary - dur2 : boundary;
+        return { task: { moverId: pushee.id, dir: dir2, boundary }, off: ds2 < 0 || ds2 + dur2 > C.DAY_MIN };
+      };
+      const natural = (pushee.start + pushee.end) / 2 >= (other.start + other.end) / 2 ? "down" : "up";
+      const prim = mkTask(natural), alt = mkTask(natural === "down" ? "up" : "down");
+      const chosen = (prim.off && !alt.off) ? alt.task : prim.task;
+      if (++synth > 40) {
+        /* runaway guard: NEVER fall through to a commit with a known overlap —
+           pause on the synthesized task and let the human decide */
+        const mover2 = w.find(x => x.id === chosen.moverId);
+        const dur2 = mover2.end - mover2.start;
+        const ds2 = chosen.dir === "up" ? chosen.boundary - dur2 : chosen.boundary;
+        const de2 = ds2 + dur2;
+        const P2 = C.scootchConflict(w, iso, chosen.moverId, C.clamp(ds2, 0, C.DAY_MIN), C.clamp(de2, 0, C.DAY_MIN), chosen.dir);
+        setCascade({ working: w, queue: [], iso, trayId, depth: moved, task: chosen, ds: ds2, de: de2, P: P2, offDay: ds2 < 0 || de2 > C.DAY_MIN, moverId: chosen.moverId, touched: [...tset] });
+        setPreview(null);
+        return;
+      }
+      q.push(chosen);
     }
-    commitCascade(w, trayId, moved, tset);
+    commitCascade(w, trayId, moved, tset, iso);
   }
   function beginCascade(opt, d, iso) {
     let working = allRef.current.slice(), trayId = null, dropId;
@@ -1387,7 +1548,13 @@ function CalendarApp() {
   const selectTray = (id) => setSelectedTrayId(cur => cur === id ? null : id);
   const removeTray = (id) => { setTray(tr => tr.filter(x => x.id !== id)); if (selectedTrayId === id) setSelectedTrayId(null); };
   const toggleTrayLock = (id) => setTray(tr => tr.map(x => x.id === id ? { ...x, locked: !x.locked } : x));
-  function consumeTray(d) { if (d.mode === "tray" && !d.trayItem.locked) { setTray(tr => tr.filter(x => x.id !== d.trayItem.id)); setSelectedTrayId(null); } }
+  function consumeTray(d) {
+    if (d.mode !== "tray") return;
+    if (!d.trayItem.locked) { setTray(tr => tr.filter(x => x.id !== d.trayItem.id)); setSelectedTrayId(null); }
+    /* an AI place-proposal rides the tray path with trayItem.id === proposal id —
+       the moment its placement commits, the ghost has done its job */
+    setProposals(ps => ps.some(p => p.id === d.trayItem.id) ? ps.filter(p => p.id !== d.trayItem.id) : ps);
+  }
 
   /* ---------- tray sections ---------- */
   const addSection = () => setTraySections(s => [...s, { id: C.uid("sec"), name: "New section", collapsed: false }]);
@@ -1586,7 +1753,7 @@ function CalendarApp() {
       {settingsOpen && <SettingsModal types={types} aiAuto={aiAuto} onAiAuto={setAiAuto}
         onClose={() => setSettingsOpen(false)}
         onSave={(rows) => { setTypes(rows); setSettingsOpen(false); toast("Types saved"); }}
-        onReset={() => { const s = C.resetSeed(); if (window.GCAL) window.GCAL.disconnect(); try { localStorage.removeItem("gcal-connected"); } catch (e) {} setGcalOn(false); setEvents(s.events); setTypes(s.types); setTray(s.tray); setRules(s.rules || C.DEFAULT_RULES); setTraySections(s.traySections || []); setWeekOffset(0); setSettingsOpen(false); toast("Reset to sample week"); }} />}
+        onReset={() => { const s = C.resetSeed(); if (window.GCAL) window.GCAL.disconnect(); try { localStorage.removeItem("gcal-connected"); } catch (e) {} setGcalOn(false); setProposals([]); setEvents(s.events); setTypes(s.types); setTray(s.tray); setRules(s.rules || C.DEFAULT_RULES); setTraySections(s.traySections || []); setWeekOffset(0); setSettingsOpen(false); toast("Reset to sample week"); }} />}
       {rulesOpen && <RulesModal rules={rules} types={types}
         onClose={() => setRulesOpen(false)}
         onSave={(rows) => { setRules(rows); setRulesOpen(false); toast("Routines saved"); }} />}
