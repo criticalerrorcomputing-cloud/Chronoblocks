@@ -1,26 +1,5 @@
-/* ============================================================
-   Chronoblocks ⇄ Google Calendar bridge.
-
-   This file is the integration seam for two-way sync. It has two
-   halves:
-
-   1) MAPPING (this commit) — pure, testable functions that convert a
-      Google Calendar API event <-> a Chronoblocks block. No network,
-      no auth, no DOM. Everything the rest of the sync builds on.
-
-   2) AUTH + SYNC (next commit, once an OAuth client ID exists) —
-      Google Identity Services token flow + fetch() to the Calendar
-      v3 REST API (events.list / insert / patch / delete), sync tokens
-      for incremental pulls, and write-back routed through the resolver
-      so every change is previewed + approved before it hits Google.
-
-   Chronoblocks models a block as { date: "YYYY-MM-DD", start/end:
-   minutes-into-the-local-day }. Google models start/end as RFC3339
-   datetimes (timed) or bare dates (all-day). The mapping reconciles
-   the two and, for write-back, carries the Google identity fields
-   (gid / calendarId / etag) on the block so a later edit patches the
-   right event without clobbering fields Chronoblocks doesn't model.
-   ============================================================ */
+/* Google Calendar mapping, session-scoped OAuth, conditional updates and
+   idempotent inserts. Local edits never write remotely until explicit Sync. */
 (function () {
   const C = window.CHRONO;
   const DAY_MIN = 1440;
@@ -38,6 +17,22 @@
     const [y, mo, da] = dateIso.split("-").map(Number);
     const dayAdd = Math.floor(minutes / 1440), m = minutes % 1440;
     const d = new Date(y, mo - 1, da + dayAdd, Math.floor(m / 60), m % 60, 0);
+    // Date normalizes missing daylight-saving times (02:30 -> 03:30).
+    // Reject that conversion rather than silently exporting different geometry.
+    const expectedDay = new Date(y, mo - 1, da + dayAdd, 12);
+    if (d.getFullYear() !== expectedDay.getFullYear() || d.getMonth() !== expectedDay.getMonth() ||
+        d.getDate() !== expectedDay.getDate() || d.getHours() !== Math.floor(m / 60) || d.getMinutes() !== m % 60)
+      throw new Error('This local clock time does not exist because of a daylight-saving change. Choose another time before syncing.');
+    // The repeated fall-back hour has two possible instants. Until the editor
+    // can select an occurrence, never silently select the earlier one on sync.
+    const tomorrow = new Date(d); tomorrow.setDate(tomorrow.getDate() + 1);
+    const repeatedMinutes = tomorrow.getTimezoneOffset() - d.getTimezoneOffset();
+    if (repeatedMinutes > 0) {
+      const later = new Date(+d + repeatedMinutes * 60000);
+      if (later.getFullYear() === d.getFullYear() && later.getMonth() === d.getMonth() &&
+          later.getDate() === d.getDate() && later.getHours() === d.getHours() && later.getMinutes() === d.getMinutes())
+        throw new Error('This local clock time occurs twice during a daylight-saving change. Choose an unambiguous time before syncing.');
+    }
     const off = -d.getTimezoneOffset(), sign = off >= 0 ? "+" : "-", oa = Math.abs(off);
     return d.getFullYear() + "-" + p2(d.getMonth() + 1) + "-" + p2(d.getDate())
       + "T" + p2(d.getHours()) + ":" + p2(d.getMinutes()) + ":00"
@@ -81,7 +76,8 @@
         id: ev.id, date, start: startMin, end: endMin,
         title, typeId: opts.typeId || null, notes: ev.description || "",
         gid: ev.id, gcalId: opts.calendarId || "primary", etag: ev.etag, tz: st.timeZone || localTz(),
-        meeting: !!meeting
+        meeting: !!meeting,
+        ...(ev.recurringEventId ? {recurrence:{seriesId:ev.recurringEventId,...(ev.originalStartTime?.date ? {originalDate:ev.originalStartTime.date} : {}),...(ev.originalStartTime?.dateTime ? {originalDateTime:ev.originalStartTime.dateTime} : {})}} : {})
       }
     };
   }
@@ -103,13 +99,13 @@
   const DEFAULT_CLIENT_ID = "511353725934-ffpj551sb0bq4cb4i3mbngijck5m4cdd.apps.googleusercontent.com";
   const SCOPE = "https://www.googleapis.com/auth/calendar.events";  // read + write of events
   const TKEY = "gcal-token-v1";
-  let CLIENT_ID = DEFAULT_CLIENT_ID, tokenClient = null, accessToken = null, tokenExp = 0, pending = [];
+  let CLIENT_ID = DEFAULT_CLIENT_ID, tokenClient = null, accessToken = null, tokenExp = 0, pending = [], authGeneration=0;
 
   function init(clientId) { if (clientId) CLIENT_ID = clientId; }
   function ready() { return !!(window.google && window.google.accounts && window.google.accounts.oauth2); }
   function connected() { return !!accessToken && Date.now() < tokenExp; }
-  function saveTok() { try { localStorage.setItem(TKEY, JSON.stringify({ t: accessToken, e: tokenExp })); } catch (e) {} }
-  function restoreTok() { try { const s = JSON.parse(localStorage.getItem(TKEY) || "null"); if (s && s.t && Date.now() < s.e) { accessToken = s.t; tokenExp = s.e; } } catch (e) {} }
+  function saveTok() { try { sessionStorage.setItem(TKEY, JSON.stringify({ t: accessToken, e: tokenExp })); } catch (e) {} }
+  function restoreTok() { try { localStorage.removeItem(TKEY);const s = JSON.parse(sessionStorage.getItem(TKEY) || "null"); if (s && s.t && Date.now() < s.e) { accessToken = s.t; tokenExp = s.e; } } catch (e) {} }
   restoreTok();                              // reuse a still-valid token across reloads → no re-auth within the hour
 
   /* run cb once the GIS library has loaded (its <script> is async) */
@@ -131,20 +127,23 @@
       if (!ready()) return reject(new Error("Google auth library hasn't loaded yet — retry in a moment"));
       if (!CLIENT_ID) return reject(new Error("No OAuth client ID set"));
       if (!tokenClient) {
+        const generation=authGeneration;
         tokenClient = window.google.accounts.oauth2.initTokenClient({
           client_id: CLIENT_ID, scope: SCOPE,
           /* pending is a QUEUE: overlapping connect() calls (e.g. the silent
              on-load re-grant racing a Connect click) all settle from whichever
              token response lands — no orphaned promise can hang the UI */
           callback: (resp) => {
+            if(generation!==authGeneration)return;
             const ps = pending; pending = [];
+            if(!ps.length)return; // A disconnected or cancelled request cannot reconnect the board.
             if (resp && resp.error) { ps.forEach(p => p.reject(new Error(resp.error_description || resp.error))); return; }
             accessToken = resp.access_token;
             tokenExp = Date.now() + ((resp.expires_in || 3600) * 1000) - 60000;
             saveTok();
             ps.forEach(p => p.resolve(accessToken));
           },
-          error_callback: (err) => { const ps = pending; pending = []; ps.forEach(p => p.reject(new Error((err && err.type) || "auth cancelled"))); },
+          error_callback: (err) => {if(generation!==authGeneration)return; const ps = pending; pending = []; ps.forEach(p => p.reject(new Error((err && err.type) || "auth cancelled"))); },
         });
       }
       pending.push({ resolve, reject });
@@ -152,7 +151,7 @@
       else if (opts.interactive) tokenClient.requestAccessToken({ prompt: "consent" });   // a click outranks an in-flight silent attempt
     });
   }
-  function disconnect() { accessToken = null; tokenExp = 0; try { localStorage.removeItem(TKEY); } catch (e) {} }
+  function disconnect() { authGeneration++;tokenClient=null;accessToken = null; tokenExp = 0;const ps=pending;pending=[];ps.forEach(p=>p.reject(new Error('Connection cancelled')));try { sessionStorage.removeItem(TKEY);localStorage.removeItem(TKEY); } catch (e) {} }
 
   async function api(path, opts) {
     if (!connected()) throw new Error("Not connected to Google");
@@ -160,7 +159,9 @@
       headers: Object.assign({ Authorization: "Bearer " + accessToken, "Content-Type": "application/json" }, opts && opts.headers)
     }));
     if (res.status === 401) { disconnect(); throw new Error("Google session expired — reconnect"); }
-    if (!res.ok) throw new Error("Google API " + res.status + ": " + (await res.text()).slice(0, 300));
+    // Remote response bodies can contain reflected event data or credentials.
+    // Keep user-visible failures useful without echoing those bodies into UI/logs.
+    if (!res.ok) {const err=new Error('Google API '+res.status+(res.status===412?': Event changed remotely; refresh and review.':res.status===403?': Permission denied; review calendar access.':': Request failed; changes remain pending.'));err.status=res.status;throw err;}
     return res.status === 204 ? null : res.json();
   }
 
@@ -170,7 +171,7 @@
   async function listRange(timeMinIso, timeMaxIso, calendarId) {
     calendarId = calendarId || "primary";
     const blocks = [], skipped = [];
-    let pageToken = null;
+    let pageToken = null;const seenTokens=new Set(),seenIds=new Set();let pages=0;
     do {
       const params = new URLSearchParams({
         singleEvents: "true", orderBy: "startTime", maxResults: "250",
@@ -178,11 +179,18 @@
       });
       if (pageToken) params.set("pageToken", pageToken);
       const data = await api("/calendars/" + encodeURIComponent(calendarId) + "/events?" + params.toString());
-      for (const ev of (data.items || [])) {
-        const m = mapToBlock(ev, { calendarId });
-        if (m.block) blocks.push(m.block); else skipped.push(m);
+      const items=data?.items===undefined&&data?.kind==='calendar#events'?[]:data?.items;
+      if(!data||typeof data!=='object'||!Array.isArray(items)||++pages>1000)throw new Error('Invalid or incomplete Google response; the local calendar was not replaced.');
+      for (const ev of items) {
+        if(!ev||typeof ev.id!=='string'||!ev.id||ev.id.length>1000||seenIds.has(ev.id)||seenIds.size>=50000)throw new Error('Invalid or duplicate Google event; refresh again before merging.');
+        seenIds.add(ev.id);
+        const mapped=mapToBlocks(ev,{calendarId,from:timeMinIso,to:timeMaxIso});
+        if(mapped.skip)throw new Error('Invalid Google event timing; refresh again before merging.');
+        blocks.push(...mapped.blocks);if(mapped.skip)skipped.push(mapped);
       }
       pageToken = data.nextPageToken;
+      if(pageToken!=null&&(typeof pageToken!=='string'||!pageToken||seenTokens.has(pageToken)))throw new Error('Invalid Google pagination; the local calendar was not replaced.');
+      if(pageToken)seenTokens.add(pageToken);
     } while (pageToken);
     return { blocks, skipped };
   }
@@ -192,6 +200,7 @@
      clobbered — the app then tells the user to refresh. PATCH only touches the
      fields we send; attendees/reminders/colour/etc. stay intact. */
   async function patchEvent(block) {
+    if(block.readOnly||block.recovery||!block.etag)throw new Error('Refresh and review this event before syncing');
     if (!block.gid) throw new Error("event has no Google id");
     return api("/calendars/" + encodeURIComponent(block.gcalId || "primary") + "/events/" + encodeURIComponent(block.gid), {
       method: "PATCH",
@@ -202,14 +211,41 @@
   /* create a brand-new Google event from a local block — the returned object
      carries the id/etag the caller must adopt as gid/etag/gBase */
   async function insertEvent(block, calendarId) {
-    return api("/calendars/" + encodeURIComponent(calendarId || block.gcalId || "primary") + "/events", {
-      method: "POST", body: JSON.stringify(mapToGoogle(block))
-    });
+    if(block.recovery||block.readOnly)throw new Error('Review the recovered copy before syncing');
+    const id=block.gInsertId;
+    if(!/^[a-v0-9]{5,1024}$/.test(id||''))throw new Error('Save a stable Google insertion ID before syncing');
+    const path="/calendars/"+encodeURIComponent(calendarId||block.gcalId||'primary')+'/events';
+    try{return await api(path,{method:'POST',body:JSON.stringify({...mapToGoogle(block),id,extendedProperties:{private:{chronoblocksId:block.id}}})});}
+    catch(e){
+      if(e.status!==409)throw e;
+      const existing=await api(path+'/'+encodeURIComponent(id));
+      if(existing.id!==id||existing.extendedProperties?.private?.chronoblocksId!==block.id)throw new Error('Google ID conflict — no event was overwritten');
+      return {...existing,recoveredInsert:true};
+    }
   }
   async function deleteEvent(block) {
     if (!block.gid) throw new Error("event has no Google id");
-    return api("/calendars/" + encodeURIComponent(block.gcalId || "primary") + "/events/" + encodeURIComponent(block.gid), { method: "DELETE" });
+    if(block.readOnly||block.recovery||!block.etag)throw new Error('Refresh and review this event before deleting');
+    return api("/calendars/" + encodeURIComponent(block.gcalId || "primary") + "/events/" + encodeURIComponent(block.gid), { method: "DELETE",headers:{'If-Match':block.etag} });
   }
 
-  window.GCAL = { mapToBlock, mapToGoogle, localRFC3339, localTz, init, ready, whenReady, connect, connected, disconnect, listRange, patchEvent, insertEvent, deleteEvent, SCOPE };
+  function mapToBlocks(ev,opts={}) {
+    if(ev.status==='cancelled'||ev.transparency==='transparent')return {blocks:[]};
+    const mapped=mapToBlock(ev,opts);
+    if(mapped.block)return {blocks:[mapped.block]};
+    if(!['all-day','multi-day'].includes(mapped.skip))return {blocks:[],skip:mapped.skip};
+    const allDay=!!ev.start?.date;
+    const start=allDay?C.dateFromIso(ev.start.date):new Date(ev.start.dateTime),end=allDay?C.dateFromIso(ev.end.date):new Date(ev.end.dateTime);
+    if(!Number.isFinite(+start)||!Number.isFinite(+end)||end<=start)return {blocks:[],skip:'Invalid Google span'};
+    const from=opts.from?new Date(opts.from):start,to=opts.to?new Date(opts.to):end;
+    const cursor=new Date(Math.max(+start,+from));cursor.setHours(0,0,0,0);const blocks=[];
+    for(let count=0;cursor<end&&cursor<to&&count<3700;count++){
+      const next=new Date(cursor);next.setDate(next.getDate()+1);
+      const date=C.isoOf(cursor),s=cursor<=start&&start<next?minsOf(start):0,e=end>=next?1440:minsOf(end);
+      if(e>s&&next>from)blocks.push({id:ev.id+'@'+date,date,start:s,end:e,title:ev.summary||'(no title)',notes:ev.description||'',typeId:opts.typeId||null,gid:ev.id,gcalId:opts.calendarId||'primary',etag:ev.etag,readOnly:true,locked:true,meeting:true,gcal:true});
+      cursor.setDate(cursor.getDate()+1);
+    }
+    return {blocks};
+  }
+  window.GCAL = { mapToBlock, mapToBlocks, mapToGoogle, localRFC3339, localTz, init, ready, whenReady, connect, connected, disconnect, listRange, patchEvent, insertEvent, deleteEvent, SCOPE };
 })();

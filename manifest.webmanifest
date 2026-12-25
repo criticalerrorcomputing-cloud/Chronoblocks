@@ -1,0 +1,12 @@
+{
+  "id": "./Calendar.html",
+  "name": "Chronoblocks",
+  "short_name": "Chronoblocks",
+  "description": "A local-first time-blocking calendar",
+  "start_url": "./Calendar.html",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#10101b",
+  "theme_color": "#10101b",
+  "icons": [{"src": "calendar-icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any"}]
+}

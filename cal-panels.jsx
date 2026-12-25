@@ -5,40 +5,68 @@
 const { useState: usePState, useRef: usePRef, useEffect: usePEffect, useLayoutEffect: usePLayout } = React;
 
 /* ---------- TRAY ---------- */
-function Tray({ tray, traySections, typeMap, hidden, width, selectedTrayId, glowIds, unsortedCollapsed, dropSecId, onToggleUnsorted, onSelectTray, onTrayPointerDown, onRemove, onAdd, onToggleLock, onEditTray, onAddSection, onRenameSection, onDeleteSection, onToggleSection, onResizeStart, dropArmed }) {
+function Tray({ tray, traySections, typeMap, hidden, width, selectedTrayId, glowIds, unsortedCollapsed, dropSecId, onToggleUnsorted, onSelectTray, onTrayPointerDown, onRemove, onAdd, onToggleLock, onEditTray, onAddSection, onRenameSection, onDeleteSection, onToggleSection, onResizeStart, dropArmed, onHide, previewDisabled=false }) {
   const C = window.CHRONO;
   const glow = glowIds || [];
   const sections = traySections || [];
   const [editSec, setEditSec] = usePState(null);
-  const secClickRef = usePRef({ id: null, t: 0 });
   const glowRef = usePRef(null);
+  const rootRef=usePRef(null),listRef=usePRef(null),hoverCardRef=usePRef(null);
+  const [hoveredId,setHoveredId]=usePState(null),[sizePreview,setSizePreview]=usePState(null);
+  const clearSize=()=>{hoverCardRef.current=null;setHoveredId(null);setSizePreview(null);};
+  const showSize=(t,e)=>{
+    if(hidden||previewDisabled||e.pointerType==='touch'||e.buttons>0||!window.matchMedia?.('(min-width: 901px) and (any-hover: hover)').matches)return;
+    hoverCardRef.current=e.currentTarget;setHoveredId(t.id);
+  };
+  usePLayout(()=>{
+    if(!hoveredId||hidden||previewDisabled){setSizePreview(null);return;}
+    const item=tray.find(t=>t.id===hoveredId),el=hoverCardRef.current;
+    if(!item||!el?.isConnected){clearSize();return;}
+    const measure=()=>{
+      const grid=rootRef.current?.closest('.cal-body')?.querySelector('.cal-scroll'),column=grid?.querySelector('.cal-col');
+      if(!window.matchMedia?.('(min-width: 901px) and (any-hover: hover)').matches||!el.isConnected||!el.getClientRects().length||!column||!rootRef.current){clearSize();return;}
+      const layout=C.trayPreviewLayout({duration:item.duration,pxPerMin:C.PX_PER_MIN,card:el.getBoundingClientRect(),tray:rootRef.current.getBoundingClientRect(),grid:grid.getBoundingClientRect(),columnWidth:column.clientWidth,viewportHeight:window.innerHeight});
+      setSizePreview(layout?{...layout,item}:null);
+    };
+    const escape=e=>{if(e.key==='Escape')clearSize();};
+    measure();const ro=typeof ResizeObserver==='undefined'?null:new ResizeObserver(measure);ro?.observe(rootRef.current);ro?.observe(el);
+    window.addEventListener('resize',measure);window.addEventListener('scroll',clearSize,true);window.addEventListener('blur',clearSize);window.addEventListener('keydown',escape);
+    return()=>{ro?.disconnect();window.removeEventListener('resize',measure);window.removeEventListener('scroll',clearSize,true);window.removeEventListener('blur',clearSize);window.removeEventListener('keydown',escape);};
+  },[hoveredId,hidden,previewDisabled,tray,width,traySections,unsortedCollapsed]);
 
-  /* when a block is freshly stashed, scroll it into view so it never
-     lands silently below the fold */
-  usePEffect(() => {
-    if (glow.length && glowRef.current && glowRef.current.scrollIntoView)
-      glowRef.current.scrollIntoView({ block: "nearest", behavior: "smooth" });
-  }, [glowIds]);
+  /* Reveal a freshly stashed block before its first paint. Smooth scrolling
+     made long sections look like the drop had not finished. Only move the
+     tray's scroll container, never the calendar or an outer page ancestor. */
+  usePLayout(() => {
+    const list=listRef.current,card=glowRef.current;
+    if(hidden||!glow.length||!list||!card)return;
+    const r=card.getBoundingClientRect(),bounds=list.getBoundingClientRect();
+    const top=bounds.top+list.clientTop,bottom=top+list.clientHeight;
+    const delta=r.top<top?r.top-top:r.bottom>bottom?r.bottom-bottom:0;
+    if(delta)list.scrollTo({top:list.scrollTop+delta,behavior:"instant"});
+  }, [glowIds,hidden]);
 
   const card = (t) => {
     const type = typeMap[t.typeId] || { color: "#888", name: "—" };
     const stop = (e) => e.target.classList.contains("tc-x") || e.target.closest(".tc-lock");
     return (
-      <div key={t.id}
+      <div key={t.id} data-trayid={t.id} role="button" tabIndex={0} aria-label={t.title+", "+C.fmtDurBig(t.duration)+". Enter to edit or place; Space to show availability."} onKeyDown={e=>{if(e.target!==e.currentTarget)return;if(e.key==="Enter"){e.preventDefault();onEditTray(t.id);}if(e.key===" "){e.preventDefault();onSelectTray(t.id);}}}
         ref={glow.length && glow[0] === t.id ? glowRef : null}
-        className={`tray-card${selectedTrayId === t.id ? " selected" : ""}${glow.includes(t.id) ? " glow" : ""}${t.locked ? " locked" : ""}`}
+        className={`tray-card${selectedTrayId === t.id ? " selected" : ""}${glow.includes(t.id) ? " tray-highlight" : ""}${t.locked ? " locked" : ""}`}
         style={{ "--ev": type.color }}
-        onPointerDown={(e) => { if (stop(e)) return; onTrayPointerDown(e, t); }}
+        onPointerEnter={e=>showSize(t,e)} onPointerLeave={clearSize}
+        onFocus={e=>showSize(t,e)} onBlur={e=>{if(!e.currentTarget.contains(e.relatedTarget))clearSize();}}
+        onPointerDown={(e) => { clearSize();if (stop(e)||(e.pointerType==='touch'&&selectedTrayId!==t.id)) return; onTrayPointerDown(e, t); }}
         onClick={(e) => { if (stop(e)) return; onSelectTray(t.id); }}
         onDoubleClick={(e) => { if (stop(e)) return; onEditTray(t.id); }}
         title="Double-click to edit">
-        <span className="tc-x" onClick={(e) => { e.stopPropagation(); onRemove(t.id); }}>✕</span>
+        <button className="tc-x" aria-label={"Remove "+t.title+" from tray"} onClick={(e) => { e.stopPropagation(); onRemove(t.id); }}>✕</button>
         <span className="tc-dur">{C.fmtDurBig(t.duration)}</span>
         <div className="tc-title">{t.title}</div>
         <div className="tc-meta">
           <span className="tc-type">{type.name}</span>
         </div>
-        <button className={`tc-lock${t.locked ? " on" : ""}`} onClick={(e) => { e.stopPropagation(); onToggleLock(t.id); }}
+        <button className={`tc-lock${t.locked ? " on" : ""}`} aria-label={(t.locked?'Unlock ':'Lock ')+t.title+' tray template'} onClick={(e) => { e.stopPropagation(); onToggleLock(t.id); }}
           title={t.locked ? "Locked — dragging makes a copy" : "Lock to tray (drag makes copies)"}>
           {t.locked ? "🔒" : "🔓"}
         </button>
@@ -52,7 +80,8 @@ function Tray({ tray, traySections, typeMap, hidden, width, selectedTrayId, glow
 
   const accordion = (sec, items, fixed) => (
     <div className={`tray-sec${sec.collapsed ? " collapsed" : ""}${dropSecId === sec.id ? " drop-target" : ""}`} key={sec.id} data-secid={sec.id}>
-      <div className="tray-sec-head" onClick={() => (fixed ? onToggleUnsorted() : onToggleSection(sec.id))}>
+      <div className="tray-sec-head" role="button" tabIndex={0} aria-expanded={!sec.collapsed} onKeyDown={e=>{if(e.target===e.currentTarget&&(e.key==="Enter"||e.key===" ")){e.preventDefault();fixed?onToggleUnsorted():onToggleSection(sec.id);}else if(e.target===e.currentTarget&&e.key==='F2'&&!fixed){e.preventDefault();setEditSec(sec.id);}}} onClick={() => (fixed ? onToggleUnsorted() : onToggleSection(sec.id))}
+        onDoubleClick={e=>{if(fixed||e.target.closest('button,input'))return;e.stopPropagation();setEditSec(sec.id);}} title={fixed?'Click to expand or collapse':'Click to expand or collapse · Double-click to rename'}>
         <span className="ts-caret">{sec.collapsed ? "▸" : "▾"}</span>
         {fixed
           ? <span className="ts-name fixed">{sec.name}</span>
@@ -61,9 +90,7 @@ function Tray({ tray, traySections, typeMap, hidden, width, selectedTrayId, glow
                 onChange={(e) => onRenameSection(sec.id, e.target.value)}
                 onKeyDown={(e) => { e.stopPropagation(); if (e.key === "Enter" || e.key === "Escape") e.target.blur(); }}
                 onBlur={() => setEditSec(null)} placeholder="Section" />
-            : <span className="ts-name"
-                onClick={(e) => { e.stopPropagation(); const now = Date.now(), r = secClickRef.current; if (r.id === sec.id && now - r.t >= 350 && now - r.t <= 900) { secClickRef.current = { id: null, t: 0 }; setEditSec(sec.id); } else { secClickRef.current = { id: sec.id, t: now }; } }}
-                onDoubleClick={(e) => { e.stopPropagation(); setEditSec(sec.id); }} title="Two slow clicks or double-click to rename">{sec.name || "Section"}</span>}
+            : <span className="ts-name">{sec.name || "Section"}</span>}
         <span className="ts-count">{items.length}</span>
         {!fixed && <button className="ts-del" onClick={(e) => { e.stopPropagation(); onDeleteSection(sec.id); }} title="Delete section (blocks move to Unsorted)">✕</button>}
       </div>
@@ -76,17 +103,19 @@ function Tray({ tray, traySections, typeMap, hidden, width, selectedTrayId, glow
   );
 
   return (
-    <aside className={`cal-tray${hidden ? " hidden" : ""}`} style={width ? { width } : null}>
-      <div className="tray-resize" onPointerDown={onResizeStart} title="Drag to resize"></div>
+    <aside ref={rootRef} className={`cal-tray${hidden ? " hidden" : ""}`} style={width ? { width } : null}>
+      <div className="tray-resize" onPointerDown={e=>{clearSize();onResizeStart(e);}} title="Drag to resize"></div>
       <div className="tray-head">
+        <button className="tray-close btn" aria-label="Close block tray" onClick={onHide}>✕</button>
         <div className="tray-title">Blocks <span className="ct">{tray.length} saved</span></div>
         <div className="tray-sub">Park a block here and its contents ride along. Only the duration is kept, never the time.</div>
       </div>
       <div className="tray-actions">
         <button className="tray-add" onClick={onAdd}>+ New block</button>
         <button className="tray-add ghost" onClick={onAddSection}>+ Section</button>
+        <button className="tray-add tray-edit-selected" disabled={!selectedTrayId} onClick={()=>selectedTrayId&&onEditTray(selectedTrayId)}>Edit / place selected</button>
       </div>
-      <div className={`tray-list${dropArmed ? " drop-armed" : ""}`}>
+      <div ref={listRef} className={`tray-list${dropArmed ? " drop-armed" : ""}`}>
         {tray.length === 0 && <div className="tray-empty">Empty.<br />Drag a block here to save it, or hit <b>+ New block</b>.</div>}
         {sections.map(sec => accordion(sec, inSection(sec.id), false))}
         {(unsorted.length > 0 || sections.length === 0) && accordion({ id: "__unsorted", name: "Unsorted", collapsed: unsortedCollapsed }, unsorted, true)}
@@ -94,12 +123,26 @@ function Tray({ tray, traySections, typeMap, hidden, width, selectedTrayId, glow
       <div className={`tray-hint${dropArmed ? " armed" : ""}`}>
         {dropArmed ? "Release to save to tray ↓" : "Double-click to edit · 🔒 keeps a copy on drag"}
       </div>
+      {!hidden&&!previewDisabled&&sizePreview&&<TraySizePreview preview={sizePreview} type={typeMap[sizePreview.item.typeId]||{color:'#888'}}/>}
     </aside>
   );
 }
 
+function TraySizePreview({preview:p,type}) {
+  const C=window.CHRONO;
+  return <div className="tray-size-preview" aria-hidden="true" data-duration-minutes={p.item.duration} style={{left:p.left,top:p.top,width:p.width,'--ev':type.color}}>
+    <div className="tray-size-caption">{C.fmtDurBig(p.item.duration)} · actual size</div>
+    <div className={'tray-size-window'+(p.clipped?' clipped':'')} style={{height:p.visibleHeight}}>
+      <div className={'cal-ev tray-size-block'+(p.height<34?' compact':'')} style={{height:p.height}}>
+        <div className="cal-ev-title">{p.item.title}</div><div className="cal-ev-time">{C.fmtDurBig(p.item.duration)}</div>
+      </div>
+      {p.clipped&&<span className="tray-size-continues">Continues below ↓</span>}
+    </div>
+  </div>;
+}
+
 /* ---------- TRAY EDIT MODAL ---------- */
-function TrayEditModal({ item, types, sections, onClose, onSave, onDelete }) {
+function TrayEditModal({ item, types, sections, onClose, onSave, onDelete, onPlace }) {
   const C = window.CHRONO;
   const [sectionId, setSectionId] = usePState(item.sectionId || "");
   const [title, setTitle] = usePState(item.title);
@@ -107,9 +150,10 @@ function TrayEditModal({ item, types, sections, onClose, onSave, onDelete }) {
   const [duration, setDuration] = usePState(item.duration);
   const [notes, setNotes] = usePState(item.notes || "");
   const type = types.find(t => t.id === typeId) || types[0];
-  const durs = []; for (let m = 15; m <= 600; m += 15) durs.push(m);
+  const [placeDate,setPlaceDate]=usePState(C.isoOf(new Date())),[placeStart,setPlaceStart]=usePState(540);
+  const durs = []; for (let m = 15; m <= 1440; m += 15) durs.push(m);if(!durs.includes(duration))durs.push(duration);durs.sort((a,b)=>a-b);
   return (
-    <div className="cal-overlay" onClick={onClose}>
+    <Dialog onClose={onClose}>
       <div className="cal-modal" onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
           <h3><span className="mh-dot" style={{ background: type.color }}></span> Edit tray block</h3>
@@ -133,12 +177,13 @@ function TrayEditModal({ item, types, sections, onClose, onSave, onDelete }) {
           <div className="field"><label>Notes</label>
             <textarea value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Rides along when you drop it onto the calendar…" /></div>
         </div>
+        {onPlace&&<details className="tray-place"><summary>Place on calendar…</summary><div className="field"><label>Date</label><input type="date" value={placeDate} onChange={e=>setPlaceDate(e.target.value)}/></div><div className="field"><label>Start</label><TimeSelect value={placeStart} onChange={setPlaceStart} max={1440-duration}/></div><button className="btn btn-primary btn-sm" disabled={!C.validDate(placeDate)||placeStart+duration>1440} onClick={()=>onPlace({...item,title:title.trim()||'Untitled',typeId,duration,notes,sectionId:sectionId||null},placeDate,placeStart)}>Place / resolve</button></details>}
         <div className="modal-foot">
           <button className="btn btn-ghost btn-sm" onClick={() => onDelete(item.id)}>Delete</button>
           <button className="btn btn-primary btn-sm" onClick={() => onSave(item.id, { title: title.trim() || "Untitled", typeId, duration, notes, sectionId: sectionId || null })}>Save</button>
         </div>
       </div>
-    </div>
+    </Dialog>
   );
 }
 
@@ -183,19 +228,19 @@ function ContextMenu({ ctx, types, typeMap, onClose, onAction }) {
 }
 
 /* ---------- TIME SELECT (15-min granularity) ---------- */
-function TimeSelect({ value, onChange, min = 0, max = 1440 }) {
+function TimeSelect({ value, onChange, min = 0, max = 1440, disabled=false, ...props }) {
   const C = window.CHRONO;
   const opts = [];
-  for (let m = 0; m <= 1440; m += 15) opts.push(m);
+  for (let m = 0; m <= 1440; m += 15) opts.push(m);if(!opts.includes(value))opts.push(value);opts.sort((a,b)=>a-b);
   return (
-    <select className="cal-time-input" value={value} onChange={(e) => onChange(parseInt(e.target.value, 10))}>
+    <select {...props} disabled={disabled} className="cal-time-input" value={value} onChange={(e) => onChange(parseInt(e.target.value, 10))}>
       {opts.map(m => <option key={m} value={m} disabled={m < min || m > max}>{m === 1440 ? "12:00 AM (+1d)" : C.fmtTime(m)}</option>)}
     </select>
   );
 }
 
 /* ---------- ADVANCED EDIT MODAL ---------- */
-function EditModal({ ev, days, types, typeMap, onClose, onSave, onDelete }) {
+function EditModal({ ev, creating=false, types, typeMap, onClose, onSave, onDelete }) {
   const C = window.CHRONO;
   const [title, setTitle] = usePState(ev.title);
   const [date, setDate] = usePState(ev.date);
@@ -205,17 +250,18 @@ function EditModal({ ev, days, types, typeMap, onClose, onSave, onDelete }) {
   const [notes, setNotes] = usePState(ev.notes || "");
 
   const dur = end - start;
-  const valid = end > start;
+  const movable=C.canMove(ev,true);
+  const valid = C.validDate(date)&&end>start&&start>=0&&end<=1440;
   const type = typeMap[typeId] || { color: "#888" };
 
   const setStartSafe = (s) => { setStart(s); if (s >= end) setEnd(Math.min(1440, s + 15)); };
   const setEndSafe = (e) => { setEnd(e); if (e <= start) setStart(Math.max(0, e - 15)); };
 
   return (
-    <div className="cal-overlay" onClick={onClose}>
+    <Dialog onClose={onClose}>
       <div className="cal-modal" onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
-          <h3><span className="mh-dot" style={{ background: type.color }}></span> Edit block</h3>
+          <h3><span className="mh-dot" style={{ background: type.color }}></span> {creating?'New block':'Edit block'}</h3>
           <button className="modal-x" onClick={onClose}>✕</button>
         </div>
         <div className="modal-body">
@@ -237,18 +283,16 @@ function EditModal({ ev, days, types, typeMap, onClose, onSave, onDelete }) {
           </div>
           <div className="field">
             <label>Day</label>
-            <select value={date} onChange={(e) => setDate(e.target.value)}>
-              {days.map(d => <option key={d.iso} value={d.iso}>{d.dow} · {d.month} {d.dom}</option>)}
-            </select>
+            <input type="date" value={date} disabled={!movable} onChange={e=>setDate(e.target.value)}/>{!movable&&<small>Time is fixed. Unpin on the calendar to move it.</small>}
           </div>
           <div className="field-row">
             <div className="field">
               <label>Start</label>
-              <TimeSelect value={start} onChange={setStartSafe} />
+              <TimeSelect value={start} disabled={!movable} onChange={setStartSafe} />
             </div>
             <div className="field">
               <label>End</label>
-              <TimeSelect value={end} onChange={setEndSafe} />
+              <TimeSelect value={end} disabled={!movable} onChange={setEndSafe} />
             </div>
           </div>
           <div className="dur-readout">Duration: {valid ? C.fmtDur(dur) : "— end must be after start"}</div>
@@ -258,29 +302,29 @@ function EditModal({ ev, days, types, typeMap, onClose, onSave, onDelete }) {
           </div>
         </div>
         <div className="modal-foot">
-          <button className="btn btn-ghost btn-sm" onClick={() => onDelete(ev.id)}>Delete</button>
+          {creating?<button className="btn btn-ghost btn-sm" onClick={onClose}>Cancel</button>:<button className="btn btn-ghost btn-sm" disabled={!C.canStash(ev)} onClick={() => onDelete(ev.id)}>Delete</button>}
           <button className="btn btn-primary btn-sm" disabled={!valid}
             onClick={() => onSave(ev.id, { title: title.trim() || "Untitled", date, start, end, typeId, notes })}>
-            Save changes
+            {creating?'Create block':'Save changes'}
           </button>
         </div>
       </div>
-    </div>
+    </Dialog>
   );
 }
 
 /* ---------- SETTINGS (event types) ---------- */
-function SettingsModal({ types, aiAuto, onAiAuto, onClose, onSave, onReset }) {
+function SettingsModal({ types, aiAuto, onAiAuto, syncState, onSyncAuthority, localSettings, onClose, onSave, onReset }) {
   const [rows, setRows] = usePState(types.map(t => ({ ...t })));
   const set = (i, k, v) => setRows(rows.map((r, j) => j === i ? { ...r, [k]: v } : r));
   const add = () => setRows([...rows, { id: window.CHRONO.uid("ty"), name: "New type", color: "#22d3ee" }]);
   const del = (i) => setRows(rows.filter((_, j) => j !== i));
 
   return (
-    <div className="cal-overlay" onClick={onClose}>
+    <Dialog onClose={onClose}>
       <div className="cal-modal wide" onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
-          <h3>Event types &amp; colors</h3>
+          <h3>Settings</h3>
           <button className="modal-x" onClick={onClose}>✕</button>
         </div>
         <div className="modal-body">
@@ -288,13 +332,28 @@ function SettingsModal({ types, aiAuto, onAiAuto, onClose, onSave, onReset }) {
           <div className="type-rows">
             {rows.map((r, i) => (
               <div className="type-row" key={r.id}>
-                <input type="color" value={r.color} onChange={(e) => set(i, "color", e.target.value)} />
-                <input type="text" value={r.name} onChange={(e) => set(i, "name", e.target.value)} />
-                <button className="tr-x" onClick={() => del(i)} disabled={rows.length <= 1} title="Remove">✕</button>
+                <input aria-label={"Color for "+r.name} type="color" value={r.color} onChange={(e) => set(i, "color", e.target.value)} />
+                <input aria-label="Type name (required)" required type="text" value={r.name} onChange={(e) => set(i, "name", e.target.value)} />
+                <button className="tr-x" aria-label={'Remove type '+(r.name||'unnamed')} onClick={() => del(i)} disabled={rows.length <= 1} title="Remove">✕</button>
               </div>
             ))}
           </div>
           <button className="settings-add" onClick={add}>+ Add type</button>
+
+          {localSettings}
+          <div className="settings-ai">
+            <label className="field">Sync authority
+              <select value={syncState?.authority || 'chronoblocks'} onChange={e=>onSyncAuthority(e.target.value)}>
+                <option value="chronoblocks">Chronoblocks</option>
+                <option value="google">Google Calendar</option>
+              </select>
+            </label>
+            <div className="settings-note">Your preferred version when reviewing competing edits. Changing this saves your preference only; it does not sync, move, or overwrite events.</div>
+            <div className="settings-note">Build {window.CHRONO_BUILD?.version||'source'} · {window.CHRONO_BUILD?.id||'unbundled'}</div>
+            <div className="settings-note" role="status">{syncState?.pending.length || 0} scheduled change{syncState?.pending.length===1?'':'s'} waiting for Google sync.</div>
+            {!!syncState?.pending.some(p=>['stash','delete'].includes(p.kind)) && <div className="settings-note">Pending removals are saved for review. Sending removals will be enabled with the full two-way sync workflow.</div>}
+            {!!syncState?.recovery.length && <div className="settings-note">{syncState.recovery.length} imported sync operation{syncState.recovery.length===1?'':'s'} kept for recovery only. These cannot send changes to Google.</div>}
+          </div>
 
           <div className="settings-ai">
             <div className="settings-note" style={{ marginBottom: 6 }}>AI assistant permissions</div>
@@ -303,71 +362,18 @@ function SettingsModal({ types, aiAuto, onAiAuto, onClose, onSave, onReset }) {
               <span><b>Let AI auto-resolve conflicts</b> — off by default. When off, an AI can add blocks and routines
                 and edit details freely, but anything that would collide with your existing blocks becomes a
                 <b> pending proposal</b>: you review and approve it in the conflict resolver. When on, the AI may
-                apply simple one-shot fixes (jump / squeeze / park) itself; step-by-step scootches always ask you.</span>
+                shorten the incoming block to fit a gap itself; moving or stashing neighbors and step-by-step scootches always ask you.</span>
             </label>
           </div>
         </div>
         <div className="modal-foot" style={{ justifyContent: "space-between" }}>
           <button className="settings-danger" onClick={onReset}>Reset everything to sample week</button>
-          <button className="btn btn-primary btn-sm" onClick={() => onSave(rows.filter(r => r.name.trim()))}>Save types</button>
+          <button className="btn btn-primary btn-sm" disabled={!rows.length||rows.some(r=>!r.name.trim())} onClick={() => onSave(rows)}>Save types</button>
         </div>
       </div>
-    </div>
+    </Dialog>
   );
 }
-
-/* ---------- RESOLVE POPOVER (shared visual language) ----------
-   A small popover anchored beside where you dropped, instead of a
-   screen-covering modal — so the blocks stay visible. Each choice is
-   a "play by play": one coloured bar per block (title + time), an
-   arrow showing who moves which way, scissors for a squeeze. */
-/* Position the popover beside the day column you dropped on (flipping
-   to the other side if there's no room), fully clamped to the viewport
-   so it never overlaps the work area or runs off the bottom. Measured
-   from the real element size in a layout effect (no flash). */
-const RZ_W = 276;                    // .cal-resolve width (mirrors the CSS)
-const TIER_GAP = RZ_W + 10;          // tier two's left offset from tier one → 10px visual gap
-const PAIR_EXTENT = TIER_GAP + RZ_W; // full width of the two-tier pair, tier-one-left → tier-two-right
-function placeResolve(el, at) {
-  const M = 10, vw = window.innerWidth, vh = window.innerHeight;
-  const w = el.offsetWidth;
-  /* hard cap on height so the popover can never exceed the viewport — mirrors
-     the CSS max-height (min(74vh,540)) and shrinks further on very short
-     windows so the bottom is always inside the screen */
-  const cap = Math.min(0.74 * vh, 540, vh - 2 * M);
-  const h = Math.min(el.offsetHeight, cap);
-  const a = at || {}, col = a.col;
-  /* Two-tier resolver: tier two sits `tierOffset` px right of tier one. We
-     place the PAIR as a unit — `pairExtent` is its full width (tier-one-left →
-     tier-two-right). The pair's left origin (`base`) is clamped so the whole
-     pair stays on screen; when it would run off the right edge we slide the
-     pair left, keeping the two tiers glued side by side at any window width.
-     A solo popover (no cascade) passes no pairExtent → it falls back to its
-     own width and positions beside the column as before. */
-  const off = a.tierOffset || 0;
-  const extent = a.pairExtent || w;
-  let base = col ? col.right + 14 : (a.x != null ? a.x : vw / 2) + 18;
-  if (base + extent > vw - M) base = vw - M - extent;        // pair overflows right → pull it left
-  base = Math.max(M, base);
-  const left = Math.max(M, Math.min(base + off, vw - w - M));
-  let top = (a.y != null ? a.y : 120) - Math.min(44, h / 4);
-  top = Math.max(M, Math.min(top, vh - h - M));              // never below the bottom
-  return { left, top, maxHeight: Math.round(cap) + "px" };
-}
-function useResolvePos(ref, at) {
-  const [pos, setPos] = usePState({ left: -9999, top: -9999, visibility: "hidden" });
-  usePLayout(() => { if (ref.current) setPos(placeResolve(ref.current, at)); }, [at]);
-  return pos;
-}
-
-/* clean inline glyphs (stroked via CSS) */
-const ArcUp = () => <svg className="rz-glyph arc" viewBox="0 0 24 40"><path d="M17 33 Q5 21 12 9" /><path d="M7 14 L12 8 L17 14" /></svg>;
-const ArcDown = () => <svg className="rz-glyph arc" viewBox="0 0 24 40"><path d="M17 7 Q5 19 12 31" /><path d="M7 26 L12 32 L17 26" /></svg>;
-const Scissors = () => <svg className="rz-glyph sciss" viewBox="0 0 24 24"><circle cx="6" cy="7" r="2.4" /><circle cx="6" cy="17" r="2.4" /><path d="M8 8.4 L20 15" /><path d="M8 15.6 L20 9" /></svg>;
-/* arrow dropping into a tray/box — "this one goes to the tray" */
-const StashIn = () => <svg className="rz-glyph stashin" viewBox="0 0 24 24"><path d="M12 3 L12 12" /><path d="M8 8.5 L12 12.5 L16 8.5" /><path d="M4 15 L4 20 L20 20 L20 15" /></svg>;
-/* arrow landing on a baseline — "your block drops in right here" */
-const DropIn = () => <svg className="rz-glyph drop" viewBox="0 0 24 32"><path d="M12 5 L12 19" /><path d="M6 13 L12 20 L18 13" /><path d="M5 26 H19" /></svg>;
 
 /* bold, unmistakable action icons for the compact icon-only resolver */
 const IcUp = () => <svg className="rz-ico" viewBox="0 0 24 24"><path d="M12 20 V5.5" /><path d="M5.5 12 L12 5 L18.5 12" /></svg>;
@@ -376,113 +382,22 @@ const IcSplit = () => <svg className="rz-ico" viewBox="0 0 24 24"><path d="M12 1
 const IcSwap = () => <svg className="rz-ico" viewBox="0 0 24 24"><path d="M8.5 4 V20" /><path d="M4.5 8 L8.5 4 L12.5 8" /><path d="M15.5 20 V4" /><path d="M11.5 16 L15.5 20 L19.5 16" /></svg>;
 const IcScissors = () => <svg className="rz-ico sciss" viewBox="0 0 24 24"><circle cx="6" cy="7" r="2.5" /><circle cx="6" cy="17" r="2.5" /><path d="M8 8.4 L20 15" /><path d="M8 15.6 L20 9" /></svg>;
 const IcStash = () => <svg className="rz-ico" viewBox="0 0 24 24"><path d="M12 3 V12" /><path d="M8 8.5 L12 12.5 L16 8.5" /><path d="M4 15 V20 H20 V15" /></svg>;
-/* horseshoe magnet — "jump to the nearest open slot" */
-const IcJump = () => <svg className="rz-ico" viewBox="0 0 24 24"><path d="M6 3 V11 a6 6 0 0 0 12 0 V3" /><path d="M3 3.5 H9 M15 3.5 H21" /></svg>;
-/* arrow dropping into a slot between two edges — "send the neighbour to its gap" */
-const IcPark = () => <svg className="rz-ico" viewBox="0 0 24 24"><path d="M4 5 H20 M4 19 H20" /><path d="M12 9 V15" /><path d="M9 12 L12 15.5 L15 12" /></svg>;
 function optIcon(opt) {
   if (opt.kind === "squeeze") return <IcScissors />;
   if (opt.kind === "swap") return <IcSwap />;
   if (opt.kind === "stash") return <IcStash />;
   if (opt.kind === "shove") return <IcSplit />;
-  if (opt.kind === "jump") return <IcJump />;
-  if (opt.kind === "park") return <IcPark />;
   if (opt.key === "up") return <IcUp />;
   if (opt.key === "down") return <IcDown />;
   return <IcSplit />;
 }
 function optLabel(opt) {
-  if (opt.cap) return opt.cap;          // dynamic caption (e.g. Jump's signed delta "+25m")
+  if (opt.cap) return opt.cap;
   return opt.kind === "squeeze" ? "Squeeze" : opt.kind === "swap" ? "Swap"
     : opt.kind === "stash" ? (opt.key === "clear" ? "Clear" : "Stash")
-    : opt.kind === "shove" ? "Apart" : opt.kind === "park" ? "Park" : opt.kind === "jump" ? "Jump"
+    : opt.kind === "shove" ? "Apart"
     : opt.key === "up" ? "Up" : opt.key === "down" ? "Down" : "Both";
 }
-function blockGlyph(r) {
-  if (r.move === "up") return <ArcUp />;
-  if (r.move === "down") return <ArcDown />;
-  if (r.move === "swap") return <span className="rz-swap">⇅</span>;
-  if (r.stash) return <StashIn />;
-  return null;
-}
-/* `label` (the action word) rides on the inserting block's colour line,
-   which sits between the moving blocks instead of a full pill. */
-function PlanStack({ rows }) {
-  return (
-    <div className="rz-diagram">
-      {rows.map((r, i) => (
-        (r.drop || r.active) ? (
-          /* the block being placed — a real, solid block so you can see it
-             sitting where it lands, between its neighbours */
-          <div key={i} className={`rz-block rz-place${r.shrink ? " shrink" : ""}`} style={{ "--ev": r.color }}>
-            <span className="rz-arc">{r.shrink ? <Scissors /> : <DropIn />}</span>
-            <span className="rz-pill">
-              <span className="rz-dot"></span>
-              <span className="rz-ptext">
-                <span className="rz-name">{r.title}</span>
-                <span className="rz-time">{r.time}</span>
-              </span>
-            </span>
-          </div>
-        ) : (
-          <div key={i} className={`rz-block${r.move ? " move-" + r.move : ""}${r.stash ? " stash" : ""}`} style={{ "--ev": r.color }}>
-            <span className="rz-arc">{blockGlyph(r)}</span>
-            <span className="rz-pill">
-              <span className="rz-dot"></span>
-              <span className="rz-ptext">
-                <span className="rz-name">{r.title}</span>
-                <span className="rz-time">{r.time}</span>
-              </span>
-            </span>
-          </div>
-        )
-      ))}
-    </div>
-  );
-}
-/* ---------- COLLISION POPOVER ---------- */
-function CollisionModal({ collision, at, active, dim, onActivate, onClose, onChoose, onPreview, onPreviewEnd }) {
-  const ref = usePRef(null);
-  const pos = useResolvePos(ref, at || (collision && collision.at));
-  const lockedRef = usePRef(false);
-  lockedRef.current = !!(collision && collision.locked);
-  usePEffect(() => {
-    /* while a cascade is running, tier one stays put — clicks on it (or on tier
-       two) shouldn't dismiss it; only a click out on the grid cancels */
-    const away = (e) => { if (lockedRef.current) return; if (ref.current && !ref.current.contains(e.target)) onClose(); };
-    document.addEventListener("pointerdown", away);
-    return () => document.removeEventListener("pointerdown", away);
-  }, []);
-  if (!collision) return null;
-  const { res } = collision;
-  const locked = !!collision.locked;          // a cascade is running → tier one is a breadcrumb
-  const interactive = active !== false;       // only the live tier responds to clicks/hover
-
-  return (
-    <div className={`cal-resolve${locked ? " tier-step" : ""}${dim ? " tier-dim" : ""}`} ref={ref} style={pos}
-      onClick={() => { if (dim && onActivate) onActivate(); }}>
-      <div className="rz-head">
-        <span className="rz-title">{locked ? "1 · your pick" : "Doesn't fit — pick one"}</span>
-        {!locked && <button className="rz-x" onClick={onClose}>✕</button>}
-      </div>
-      <div className="rz-opts">
-        {!res.options.length && <div className="rz-empty">Nowhere to push and the gap is under 15 min. Try another spot, or resize a neighbour first.</div>}
-        {res.options.map(opt => {
-          const chosen = collision.chosenKey === opt.key;
-          return (
-            <button key={opt.key} className={`rz-opt ${opt.kind}${chosen ? " chosen" : ""}`} title={opt.desc || opt.label}
-              onClick={(e) => { if (!interactive) return; e.stopPropagation(); onChoose(opt); }}
-              onMouseEnter={() => { if (interactive) onPreview && onPreview(opt); }} onMouseLeave={() => onPreviewEnd && onPreviewEnd()}>
-              <span className="rz-ic">{optIcon(opt)}</span>
-              <span className="rz-cap">{optLabel(opt)}</span>
-            </button>
-          );
-        })}
-      </div>
-    </div>
-  );
-}
-
 /* ---------- RULES MANAGER (repeating blocks) ---------- */
 function RulesModal({ rules, types, onClose, onSave }) {
   const C = window.CHRONO;
@@ -490,14 +405,14 @@ function RulesModal({ rules, types, onClose, onSave }) {
   const set = (i, k, v) => setRows(rows.map((r, j) => j === i ? { ...r, [k]: v } : r));
   const setSeg = (i, si, k, v) => setRows(rows.map((r, j) => j === i ? { ...r, segments: r.segments.map((s, k2) => k2 === si ? { ...s, [k]: v } : s) } : r));
   const addSeg = (i) => setRows(rows.map((r, j) => j === i ? { ...r, segments: [...r.segments, { start: 540, end: 600 }] } : r));
-  const delSeg = (i, si) => setRows(rows.map((r, j) => j === i ? { ...r, segments: r.segments.filter((_, k) => k !== si) } : r));
+  const delSeg = (i, si) => {if(!window.confirm('Remove this time span and its occurrence adjustments? Other spans keep their adjustments.'))return;setRows(rows.map((r,j)=>j===i?C.removeRoutineSpan(r,si):r));};
   const addRule = () => setRows([...rows, { id: C.uid("rule"), title: "New routine", typeId: types[0].id, freq: "daily", enabled: true, byday: [0,1,2,3,4], bymonthday: 1, code: "", segments: [{ start: 1080, end: 1140 }], notes: "" }]);
   const delRule = (i) => setRows(rows.filter((_, j) => j !== i));
   const DOW = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
   const toggleDay = (i, d) => { const r = rows[i]; const cur = r.byday || []; set(i, "byday", cur.includes(d) ? cur.filter(x => x !== d) : [...cur, d].sort()); };
 
   return (
-    <div className="cal-overlay" onClick={onClose}>
+    <Dialog onClose={onClose}>
       <div className="cal-modal wide" onClick={(e) => e.stopPropagation()} style={{ width: "min(680px,95vw)" }}>
         <div className="modal-head">
           <h3>Repeating blocks &amp; routines</h3>
@@ -512,11 +427,11 @@ function RulesModal({ rules, types, onClose, onSave }) {
               <div className="rule-card" key={r.id} style={{ "--ev": type.color }}>
                 <div className="rule-top">
                   <button className={`rule-toggle${r.enabled !== false ? " on" : ""}`} onClick={() => set(i, "enabled", r.enabled === false)} title="Enable / disable">{r.enabled !== false ? "On" : "Off"}</button>
-                  <input className="rule-title" type="text" value={r.title} onChange={(e) => set(i, "title", e.target.value)} />
-                  <select className="cal-time-input rule-type" value={r.typeId} onChange={(e) => set(i, "typeId", e.target.value)}>
+                  <input aria-label="Routine title" className="rule-title" type="text" value={r.title} onChange={(e) => set(i, "title", e.target.value)} />
+                  <select aria-label="Routine type" className="cal-time-input rule-type" value={r.typeId} onChange={(e) => set(i, "typeId", e.target.value)}>
                     {types.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}
                   </select>
-                  <button className="tr-x" onClick={() => delRule(i)} title="Delete rule">✕</button>
+                  <button className="tr-x" aria-label={'Delete routine '+r.title} onClick={() => delRule(i)} title="Delete rule">✕</button>
                 </div>
 
                 <div className="rule-freq">
@@ -535,7 +450,7 @@ function RulesModal({ rules, types, onClose, onSave }) {
                 )}
                 {(r.code && r.code.trim()) && (
                   <div className="rule-code">
-                    <label className="mono-lab">Custom rule — <code>return</code> true to show. Vars: <code>date, dow</code> (0=Mon), <code>dom, month</code> (0=Jan), <code>iso</code></label>
+                    <label className="mono-lab">Custom rule — <code>return</code> true to show. Safe expression only; no JavaScript execution. Vars: <code>dow</code> (0=Mon), <code>dom, month</code> (0=Jan), <code>iso</code></label>
                     <textarea spellCheck="false" value={r.code} onChange={(e) => set(i, "code", e.target.value)} placeholder="return dow < 5;"></textarea>
                     {codeErr ? <div className="code-err">⚠ {codeErr}</div> : <div className="code-ok">✓ valid</div>}
                   </div>
@@ -545,15 +460,20 @@ function RulesModal({ rules, types, onClose, onSave }) {
                   <label className="mono-lab">Time spans (each day)</label>
                   {r.segments.map((s, si) => (
                     <div className="seg-row" key={si}>
-                      <TimeSelect value={s.start} onChange={(v) => setSeg(i, si, "start", v)} />
+                      <TimeSelect aria-label={r.title+' span '+(si+1)+' start'} value={s.start} onChange={(v) => setSeg(i, si, "start", v)} />
                       <span className="seg-dash">→</span>
-                      <TimeSelect value={s.end} onChange={(v) => setSeg(i, si, "end", v)} />
+                      <TimeSelect aria-label={r.title+' span '+(si+1)+' end'} value={s.end} onChange={(v) => setSeg(i, si, "end", v)} />
                       <span className="seg-dur">{s.end > s.start ? C.fmtDur(s.end - s.start) : "—"}</span>
-                      {r.segments.length > 1 && <button className="tr-x sm" onClick={() => delSeg(i, si)}>✕</button>}
+                      {r.segments.length > 1 && <button className="tr-x sm" aria-label={'Remove '+r.title+' span '+(si+1)} onClick={() => delSeg(i, si)}>✕</button>}
                     </div>
                   ))}
                   <button className="seg-add" onClick={() => addSeg(i)}>+ add span (e.g. wrap past midnight)</button>
                 </div>
+                {!!((r.exceptions||[]).length+(r.futureMoves||[]).length)&&<details className="routine-adjustments"><summary>Occurrence adjustments · {(r.exceptions||[]).length} exceptions · {(r.futureMoves||[]).length} future changes</summary>
+                  <p className="local-note">These override the base times above. Pins retain their exact time. Changes below take effect when you save routines.</p>
+                  {(r.exceptions||[]).map((ex,k)=><div className="routine-adjustment" key={'e'+k}><span>{ex.date} · span {ex.segment+1}{ex.cancelled?' · deleted':` → ${ex.targetDate||ex.date}${ex.start!=null?' '+C.fmtTime(ex.start):''}`}{ex.pinned?' · pinned':''}</span><button className="btn" disabled={ex.pinned} onClick={()=>set(i,'exceptions',r.exceptions.filter((_,n)=>n!==k))}>Restore default</button></div>)}
+                  {(r.futureMoves||[]).map((m,k)=><div className="routine-adjustment" key={'f'+k}><span>From {m.from} · span {m.segment+1} · {C.fmtTime(m.start)}–{C.fmtTime(m.end)}{m.dayOffset?` · ${m.dayOffset>0?'+':''}${m.dayOffset} day(s)`:''}</span><button className="btn" onClick={()=>{if(window.confirm('Remove this future schedule change? Later explicit changes and exceptions stay in place.'))set(i,'futureMoves',r.futureMoves.filter((_,n)=>n!==k));}}>Remove change</button></div>)}
+                </details>}
               </div>
             );
           })}
@@ -561,66 +481,17 @@ function RulesModal({ rules, types, onClose, onSave }) {
         </div>
         <div className="modal-foot">
           <button className="btn btn-ghost btn-sm" onClick={onClose}>Cancel</button>
-          <button className="btn btn-primary btn-sm" onClick={() => onSave(rows.filter(r => r.title.trim() && r.segments.some(s => s.end > s.start)))}>Save routines</button>
+          <button className="btn btn-primary btn-sm" disabled={rows.some(r=>!r.title.trim()||r.segments.some(s=>s.end<=s.start))} onClick={() => onSave(rows)}>Save routines</button>
         </div>
       </div>
-    </div>
-  );
-}
-
-/* ---------- SCOOTCH STEP (resolve the cascade one domino at a time) ---------- */
-function ScootchStepModal({ cascade, active, dim, onActivate, at, onPushNext, onShrink, onCancel, onPreview, onPreviewEnd }) {
-  const C = window.CHRONO;
-  const ref = usePRef(null);
-  const pos = useResolvePos(ref, at);
-  usePEffect(() => {
-    /* clicking tier one (the breadcrumb) or tier two itself shouldn't cancel;
-       only a click out on the grid does */
-    const away = (e) => { if (ref.current && !ref.current.contains(e.target) && !(e.target.closest && e.target.closest(".cal-resolve"))) onCancel(); };
-    document.addEventListener("pointerdown", away);
-    return () => document.removeEventListener("pointerdown", away);
-  }, []);
-  if (!cascade) return null;
-  const { task, P, ds, de } = cascade;
-  const dir = task.dir;
-  const ns = dir === "up" ? (P ? P.end : 0) : ds;
-  const ne = dir === "up" ? de : (P ? P.start : C.DAY_MIN);
-  const shrinkDur = ne - ns, shrinkOk = shrinkDur >= C.MIN_DUR;
-  const canPush = P && !P.locked && !cascade.offDay;   // off-day: pushing would apply an off-grid position — shrink/cancel only
-  const interactive = active !== false;
-
-  return (
-    <div className={`cal-resolve tier-step${dim ? " tier-dim" : ""}`} ref={ref} style={pos}
-      onClick={() => { if (dim && onActivate) onActivate(); }}>
-      <div className="rz-head">
-        <span className="rz-title">{P ? <>2 · bumps “{P.title}”{P.locked ? " · locked" : ""}</> : "runs off the day"}</span>
-        {interactive && <button className="rz-x" onClick={onCancel}>✕</button>}
-      </div>
-      <div className="rz-opts">
-        {canPush && (
-          <button className="rz-opt scootch" onClick={(e) => { if (!interactive) return; e.stopPropagation(); onPushNext(); }} title={`Push "${P.title}" ${dir}`}
-            onMouseEnter={() => { if (interactive) onPreview && onPreview("push"); }} onMouseLeave={() => onPreviewEnd && onPreviewEnd()}>
-            <span className="rz-ic">{dir === "up" ? <IcUp /> : <IcDown />}</span>
-            <span className="rz-cap">Push</span>
-          </button>
-        )}
-        {shrinkOk && (
-          <button className="rz-opt squeeze" onClick={(e) => { if (!interactive) return; e.stopPropagation(); onShrink(ns, ne); }} title="Shrink the block to fit"
-            onMouseEnter={() => { if (interactive) onPreview && onPreview("shrink"); }} onMouseLeave={() => onPreviewEnd && onPreviewEnd()}>
-            <span className="rz-ic"><IcScissors /></span>
-            <span className="rz-cap">Shrink</span>
-          </button>
-        )}
-        {!canPush && !shrinkOk && <div className="rz-empty">Nowhere to go and no room to shrink. Cancel and try another spot.</div>}
-      </div>
-    </div>
+    </Dialog>
   );
 }
 
 /* ---------- TOASTS ---------- */
 function Toasts({ toasts }) {
   return (
-    <div className="cal-toasts">
+    <div className="cal-toasts" role="status" aria-live="polite">
       {toasts.map(t => (
         <div key={t.id} className="cal-toast"><span className="tk">✓</span>{t.msg}</div>
       ))}
@@ -628,4 +499,4 @@ function Toasts({ toasts }) {
   );
 }
 
-Object.assign(window, { Tray, TrayEditModal, ContextMenu, EditModal, SettingsModal, CollisionModal, RulesModal, ScootchStepModal, Toasts, TimeSelect });
+Object.assign(window, { Tray, TrayEditModal, ContextMenu, EditModal, SettingsModal, RulesModal, Toasts, TimeSelect });

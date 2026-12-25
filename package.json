@@ -1,0 +1,23 @@
+{
+  "name": "chronoblocks",
+  "version": "0.2.0-alpha",
+  "private": true,
+  "scripts": {
+    "build": "node scripts/build.cjs",
+    "test": "node --test tests/*.test.cjs",
+    "check": "npm run build && npm test",
+    "test:browser": "node scripts/test-browser.cjs",
+    "test:isolated": "npm test && npm run test:browser",
+    "verify:beta": "node scripts/verify-beta.cjs",
+    "verify:beta:all": "node scripts/verify-beta.cjs --all-browsers",
+    "promote:local": "node scripts/verify-beta.cjs --all-browsers --promote"
+  },
+  "dependencies": {
+    "react": "18.3.1",
+    "react-dom": "18.3.1"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.63.0",
+    "esbuild": "0.28.2"
+  }
+}

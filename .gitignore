@@ -13,3 +13,9 @@ _unrelated/
 Thumbs.db
 Desktop.ini
 *.swp
+node_modules/
+test-results/
+.test-site/
+.test-browsers/
+.release-backups/
+npm-debug.log*

@@ -31,7 +31,7 @@ function MonthGrid({ weeks, todayIso, typeMap, events, onOpenDay, onOpenEvent, o
           const evs = byDay[day.iso] || [];
           const shown = evs.slice(0, MAX), extra = evs.length - shown.length;
           return (
-            <div key={day.iso}
+            <div key={day.iso} role="button" tabIndex={0} aria-label={'Open '+day.iso} onKeyDown={e=>{if(e.target===e.currentTarget&&(e.key==='Enter'||e.key===' ')){e.preventDefault();onOpenDay(day.iso);}}}
               className={`cm-cell${day.inMonth ? "" : " out"}${day.iso === todayIso ? " today" : ""}${di >= 5 ? " weekend" : ""}`}
               onClick={(e) => { if (e.target.closest(".cm-chip,.cm-more")) return; onOpenDay(day.iso); }}
               title="Open this day in week view">
@@ -73,7 +73,7 @@ function MonthMini({ weeks, label, todayIso, events, typeMap, weekIsos, onPickDa
         {weeks.flat().map(day => {
           const evs = byDay[day.iso] || [];
           return (
-            <button key={day.iso}
+            <button key={day.iso} aria-label={day.iso+', '+evs.length+' blocks'}
               className={`mm-day${day.inMonth ? "" : " out"}${day.iso === todayIso ? " today" : ""}${inWeek.has(day.iso) ? " inweek" : ""}`}
               onClick={(e) => { e.stopPropagation(); onPickDay(day.date); }}
               title={evs.length ? `${day.dom}: ${evs.length} block${evs.length > 1 ? "s" : ""}` : ""}>
@@ -92,7 +92,7 @@ function MonthMini({ weeks, label, todayIso, events, typeMap, weekIsos, onPickDa
 }
 
 /* ---- mini-month date picker popover (opens from the top-left) ---- */
-function MiniMonth({ anchor, todayIso, weekIsos, events, typeMap, onPick, onClose }) {
+function MiniMonth({ anchor, todayIso, weekIsos, events, rules=[], typeMap, onPick, onClose }) {
   const C = window.CHRONO;
   const [cur, setCur] = useMState(anchor);
   const ref = useMRef(null);
@@ -112,7 +112,7 @@ function MiniMonth({ anchor, todayIso, weekIsos, events, typeMap, onPick, onClos
         <div className="mini-title">{C.MONTHS_FULL[cur.getMonth()]} {cur.getFullYear()}</div>
         <button className="mini-nav" onClick={() => setCur(C.addMonths(cur, 1))} aria-label="Next month">›</button>
       </div>
-      <MonthMini weeks={C.monthMatrix(cur)} label={null} todayIso={todayIso} events={events} typeMap={typeMap} weekIsos={weekIsos} onPickDay={onPick} />
+      <MonthMini weeks={C.monthMatrix(cur)} label={null} todayIso={todayIso} events={C.boardForDates(events.filter(e=>!e.recurring),rules,C.monthMatrix(cur).flat().map(d=>d.iso))} typeMap={typeMap} weekIsos={weekIsos} onPickDay={onPick} />
       <button className="mini-today" onClick={() => onPick(new Date())}>Jump to today</button>
     </div>
   );
